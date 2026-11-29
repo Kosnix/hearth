@@ -354,6 +354,13 @@ pub fn find_window(title: &str) -> Option<HWND> {
     })
 }
 
+/// Titre d'une fenêtre (de n'importe quel processus).
+pub fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
 /// Overlay : style d'une fenêtre qui ne prend jamais le focus et n'apparaît pas dans Alt+Tab.
 pub fn make_overlay(h: HWND) {
     unsafe {

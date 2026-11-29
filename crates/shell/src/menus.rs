@@ -28,6 +28,8 @@ pub enum Act {
     Uninstall(String),
     ConfirmUninstall(String),
     AddGame,
+    /// Steam Big Picture, sur la page d'un jeu (appid) ou sur la bibliothèque.
+    BigPicture(Option<String>),
     ShowHidden,
     UpdateYes(String),
     DeleteProfile(usize),
@@ -73,8 +75,12 @@ impl Shell {
             let args = if g.user_args.trim().is_empty() { tr("Arguments de lancement") } else { format!("{} ({})", tr("Arguments de lancement"), g.user_args.trim()) };
             v.push((args, Act::Args(g.id.clone())));
             // Jeux Steam : options de lancement publiées par Steam (dont, souvent, « sans launcher »).
-            if scmd::appid_of(&g.id).is_some() {
+            if let Some(appid) = scmd::appid_of(&g.id) {
                 v.push((tr("Options de lancement Steam"), Act::SteamOptions(g.id.clone())));
+                // Lancement capricieux : le jeu se gère (lancer, vérifier, options) dans Big Picture.
+                if crate::bigpic::steam_installed() {
+                    v.push((tr("Ouvrir dans Steam Big Picture"), Act::BigPicture(Some(appid.to_string()))));
+                }
             }
         }
         if self.is_scmd_game(&g.exe) && !running {
@@ -118,6 +124,9 @@ impl Shell {
         let mut v = vec![(tr("Ajouter un jeu depuis ce PC"), Act::AddGame)];
         if hidden > 0 {
             v.push((format!("{} ({hidden})", tr("Jeux cachés")), Act::ShowHidden));
+        }
+        if crate::bigpic::steam_installed() {
+            v.push(("Steam Big Picture".to_string(), Act::BigPicture(None)));
         }
         v.push((tr("Annuler"), Act::Cancel));
         self.menu_show(tr("Ajouter"), v);
@@ -189,6 +198,10 @@ impl Shell {
                 }
             }
             Act::AddGame => self.add_open(),
+            Act::BigPicture(appid) => {
+                self.ui.set_zone(back);
+                self.bigpic_open(appid);
+            }
             Act::ShowHidden => self.show_hidden(),
             Act::ProfileRename(id) => self.profile_rename_open(&id),
             Act::ProfileAvatar(id) => self.profile_avatar_open(&id),

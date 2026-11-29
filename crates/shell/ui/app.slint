@@ -3447,6 +3447,7 @@ export component GuideMenu inherits Window {
     in property <string> game;
     in property <image> art;
     in property <bool> closing;
+    in property <bool> bigpic; // guide de Steam Big Picture (pas d’un jeu)
     in property <string> session; // durée de la partie en cours, ex. « 1 h 05 »
     in property <string> info; // boutique et temps de jeu total du jeu
     in property <int> volume: -1; // %, -1 = indisponible
@@ -3579,7 +3580,7 @@ export component GuideMenu inherits Window {
         }
         GuideRow {
             glyph: "\u{E711}";
-            label: closing ? @tr("Forcer la fermeture") : @tr("Fermer le jeu");
+            label: bigpic ? @tr("Fermer Big Picture") : closing ? @tr("Forcer la fermeture") : @tr("Fermer le jeu");
             selected: sel == 2;
             clicked => { root.sel = 2; root.action(2, 0); }
         }

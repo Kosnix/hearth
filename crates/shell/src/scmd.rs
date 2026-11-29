@@ -587,6 +587,8 @@ impl Shell {
 
     fn steam_keep_tick(&self) {
         let done = match self.steam_until.get() {
+            // Big Picture ouvert à la demande : ses fenêtres ne sont jamais réduites.
+            _ if self.bigpic_active() => true,
             Some(t) if std::time::Instant::now() < t => stores::steam_client_user() != 0 && wm::minimize_windows_of(&["steam.exe", "steamwebhelper.exe"]) > 0,
             _ => true,
         };

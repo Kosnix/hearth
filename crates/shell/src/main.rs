@@ -11,6 +11,7 @@ use i18n::tr;
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 mod addgame;
+mod bigpic;
 mod desktop;
 mod accounts;
 mod addflow;
@@ -200,6 +201,11 @@ struct Shell {
     notes: Rc<VecModel<SharedString>>,
     running: RefCell<Vec<Running>>,
     guide_tile: Cell<usize>,
+    /// Le guide ouvert est celui de Steam Big Picture (pas celui d'un jeu).
+    guide_bp: Cell<bool>,
+    /// Session Steam Big Picture ouverte depuis Hearth (début), et depuis quand Big Picture a disparu.
+    bigpic: Cell<Option<std::time::Instant>>,
+    bigpic_lost: Cell<Option<std::time::Instant>>,
     settings: Rc<settings::Settings>,
     offers: Rc<VecModel<Offer>>,
     /// Offres du catalogue affiché (titres, URLs) et leurs images locales.
@@ -403,6 +409,9 @@ fn main() -> Result<(), slint::PlatformError> {
         notes: Rc::new(VecModel::default()),
         running: RefCell::new(Vec::new()),
         guide_tile: Cell::new(0),
+        guide_bp: Cell::new(false),
+        bigpic: Cell::new(None),
+        bigpic_lost: Cell::new(None),
         settings: settings::Settings::new(),
         offers: Rc::new(VecModel::default()),
         offer_data: RefCell::new(vec![]),
@@ -1100,6 +1109,11 @@ impl Shell {
             self.open_guide(tile);
             return;
         }
+        // Steam Big Picture ouvert depuis Hearth : son propre menu (revenir, fermer Big Picture).
+        if target.is_none() && self.bigpic_active() {
+            self.open_guide_bp();
+            return;
+        }
         match target {
             // Jeu protégé ou plein écran exclusif : pas d'overlay, retour propre au shell.
             Some((_, true)) => {
@@ -1678,13 +1692,32 @@ impl Shell {
             format!("{store}  ·  {}", playtime::played_in(&pt, &playtime_key(g)))
         });
         self.guide.set_info(info.unwrap_or_default().into());
+        self.guide_bp.set(false);
+        self.guide.set_bigpic(false);
+        self.guide_session(tile);
+        self.guide.set_art(self.tile_for(tile).map(|t| t.cover).unwrap_or_default());
+        self.guide.set_closing(closing);
+        self.guide_present();
+    }
+
+    /// Guide de la session Steam Big Picture : Reprendre, Accueil, Fermer Big Picture.
+    fn open_guide_bp(&self) {
+        self.guide_bp.set(true);
+        self.guide.set_bigpic(true);
+        self.guide.set_game("Steam Big Picture".into());
+        self.guide.set_info("Steam".into());
+        self.guide.set_session(SharedString::default());
+        self.guide.set_art(slint::Image::default());
+        self.guide.set_closing(false);
+        self.guide_present();
+    }
+
+    /// Partie commune à l'ouverture du guide (jeu ou Big Picture) : état, affichage par-dessus tout.
+    fn guide_present(&self) {
         // Notifications du guide avec leur heure relative (« il y a 5 min »), recalculée à l'ouverture.
         let now = unix_now();
         let notes: Vec<SharedString> = self.notifs.iter().take(MAX_NOTES).map(|n| format!("{}  ·  {}", n.text, notif_age(now.saturating_sub(n.stamp as u64))).into()).collect();
         self.notes.set_vec(notes);
-        self.guide_session(tile);
-        self.guide.set_art(self.tile_for(tile).map(|t| t.cover).unwrap_or_default());
-        self.guide.set_closing(closing);
         self.guide.set_pad(self.ui.get_st_pad());
         self.guide.set_mouse_ok(input::sony_connected());
         self.guide.set_sel(0);
@@ -1720,6 +1753,9 @@ impl Shell {
     }
 
     fn guide_action(&self, item: i32, delta: i32) {
+        if self.guide_bp.get() && delta == 0 && self.bigpic_guide_action(item) {
+            return;
+        }
         let tile = self.guide_tile.get();
         let game = || {
             self.running.borrow().iter().find(|r| r.tile == tile).and_then(|r| r.session.main_window()).or_else(|| self.ext_game.borrow().as_ref().filter(|e| e.tile == tile).map(|e| e.hwnd))
@@ -1851,7 +1887,7 @@ impl Shell {
             self.refresh_status();
         }
         self.set_clock();
-        if wm::find_window(GUIDE_TITLE).is_some_and(wm::is_visible) {
+        if !self.guide_bp.get() && wm::find_window(GUIDE_TITLE).is_some_and(wm::is_visible) {
             self.guide_session(self.guide_tile.get());
         }
         if self.ui.get_zone() == 8 {
@@ -1871,6 +1907,7 @@ impl Shell {
             self.open_cat_keep(self.ui.get_cat());
         }
         self.track_ext_game();
+        self.bigpic_tick();
         // En jeu, L3 + R3 appartient au jeu : pas de mode souris (sinon la manette ne navigue plus au retour au menu).
         let in_game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some();
         input::set_chord(!in_game);
@@ -1923,7 +1960,8 @@ impl Shell {
         let fg = wm::foreground();
         let tracked = self.running.borrow().iter().any(|r| r.session.owns(fg))
             || self.ext_game.borrow().as_ref().is_some_and(|e| e.hwnd == fg || e.tree.contains(wm::window_pid(fg), &wm::proctree::snapshot()))
-            || self.ext_pending.get().is_some();
+            || self.ext_pending.get().is_some()
+            || self.bigpic_holds_focus(fg);
         // explorer.exe (bureau) : ce que Windows remet au premier plan par défaut quand un jeu plein
         // écran se ferme, pas une vraie appli ouverte par l'utilisateur — sinon la manette (et le
         // clavier) resterait muette indéfiniment après la fermeture d'un jeu.
