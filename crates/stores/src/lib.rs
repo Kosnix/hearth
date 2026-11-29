@@ -15,7 +15,7 @@ pub mod steamcmd;
 pub mod account;
 pub mod qr;
 
-pub use art::{asset, asset_dir, clear_art, ensure_art_for, fetch_first, purge_offers, save_art, search_sgdb};
+pub use art::{asset, asset_dir, clear_art, ensure_art_for, fetch_first, fetch_thumb, purge_offers, reset_art, save_art, search_sgdb, set_art_file, set_art_url, sgdb_choices, user_art, ArtChoice};
 
 /// Façon de lancer un jeu.
 #[derive(Clone, Debug)]

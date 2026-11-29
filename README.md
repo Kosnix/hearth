@@ -39,6 +39,8 @@ Secours si l'interface ne s'affiche pas : Ctrl+Alt+Suppr → Gestionnaire des t�
 
 - Manette Xbox : croix/stick = naviguer, A = valider, B = retour, Guide = accueil. DualSense/DualShock 4 : ✕ = valider, ○ = retour, PS = accueil. Clavier : flèches, Entrée, Échap, Début.
 - Jeu Steam au lancement capricieux : menu du jeu > « Ouvrir dans Steam Big Picture » (ou menu « + » > « Steam Big Picture ») ; le bouton guide permet de revenir à Hearth ou de fermer Big Picture.
+- Visuels d'un jeu : menu du jeu > « Visuels » : jaquette, fond et logo choisis séparément parmi les images SteamGridDB, ou image personnelle ; « Automatique » pour revenir au choix de Hearth.
+- Mises à jour de Windows : avec celles des jeux, dans Téléchargements.
 - Dans les jeux, les manettes PlayStation sont vues comme des manettes Xbox (XInput, pilotes libres ViGEmBus et HidHide, installés par Hearth) : vibrations transmises, numéro de joueur sur la DualSense, pavé tactile = Back.
 - **Bureau** (icône du bas) : ouvre le bureau Windows. Le raccourci « Mode console » du bureau (`hearth.exe console`) ramène à la console.
 - Jeux (provisoire, avant les boutiques) : `%LOCALAPPDATA%\Hearth\games.json`

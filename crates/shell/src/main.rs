@@ -27,6 +27,7 @@ mod scmd;
 mod sounds;
 mod selfupdate;
 mod winupd;
+mod visuals;
 mod playtime;
 mod prefs;
 mod settings;
@@ -244,6 +245,7 @@ struct Shell {
     pick_offers: RefCell<Vec<stores::Offer>>,
     pick_gen: Cell<u32>,
     identify_exe: RefCell<Option<PathBuf>>,
+    art_pick: RefCell<Option<visuals::ArtPick>>,
     guess_title: RefCell<String>,
     notifs: Rc<VecModel<Notif>>,
     toast_gen: Cell<u32>,
@@ -442,6 +444,7 @@ fn main() -> Result<(), slint::PlatformError> {
         pick_offers: RefCell::new(vec![]),
         pick_gen: Cell::new(0),
         identify_exe: RefCell::new(None),
+        art_pick: RefCell::new(None),
         guess_title: RefCell::new(String::new()),
         notifs: Rc::new(VecModel::default()),
         toast_gen: Cell::new(0),

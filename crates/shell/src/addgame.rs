@@ -22,7 +22,7 @@ pub fn roots() -> Vec<Entry> {
         .into_iter()
         .map(|d| Entry { label: d.name.clone(), sub: if d.removable { "USB".into() } else { String::new() }, glyph: "\u{EDA2}", path: PathBuf::from(&d.name), is_dir: true })
         .collect();
-    for (label, dir) in [("Bureau", "Desktop"), ("Téléchargements", "Downloads"), ("Documents", "Documents")] {
+    for (label, dir) in [("Bureau", "Desktop"), ("Téléchargements", "Downloads"), ("Documents", "Documents"), ("Images", "Pictures")] {
         if let Some(path) = user_dir(dir) {
             v.push(Entry { label: label.into(), sub: String::new(), glyph: "\u{E838}", path, is_dir: true });
         }
@@ -31,7 +31,7 @@ pub fn roots() -> Vec<Entry> {
 }
 
 /// Sous-dossiers puis exécutables (.exe) d'un dossier.
-pub fn list_dir(dir: &Path) -> Vec<Entry> {
+pub fn list_dir(dir: &Path, images: bool) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut dirs = vec![];
     let mut exes = vec![];
@@ -43,7 +43,10 @@ pub fn list_dir(dir: &Path) -> Vec<Entry> {
         let path = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() => dirs.push(Entry { label: name, sub: String::new(), glyph: "\u{E838}", path, is_dir: true }),
-            Ok(_) if crate::launchable(&path) => {
+            Ok(_) if images && is_image(&path) => {
+                exes.push(Entry { label: name, sub: format!("{} Ko", e.metadata().map(|m| m.len() / 1000).unwrap_or(0)), glyph: "\u{EB9F}", path, is_dir: false });
+            }
+            Ok(_) if !images && crate::launchable(&path) => {
                 // Un script ne pèse rien : on dit ce que c'est plutôt que « 0 Mo ».
                 let exe = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
                 let sub = if exe { format!("{} Mo", e.metadata().map(|m| m.len() / 1_000_000).unwrap_or(0)) } else { crate::i18n::tr("Script") };
@@ -60,6 +63,10 @@ pub fn list_dir(dir: &Path) -> Vec<Entry> {
     exes.truncate(100);
     dirs.extend(exes);
     dirs
+}
+
+pub fn is_image(p: &Path) -> bool {
+    p.extension().is_some_and(|x| ["png", "jpg", "jpeg"].iter().any(|e| x.eq_ignore_ascii_case(e)))
 }
 
 /// Titre probable d'un jeu : nom de l'exécutable, ou du dossier s'il est trop générique.

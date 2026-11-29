@@ -12,6 +12,7 @@ pub enum PickMode {
     Root,
     Dir(PathBuf),
     Identify,
+    Art,
     Hidden,
     Sounds(bool),
 }
@@ -37,14 +38,16 @@ impl Shell {
     }
 
     pub fn add_open(&self) {
+        self.art_clear();
         self.show_browse(None);
         self.ui.set_zone(6);
     }
 
-    fn show_browse(&self, dir: Option<PathBuf>) {
+    pub(crate) fn show_browse(&self, dir: Option<PathBuf>) {
+        let images = self.art_browsing();
         let entries = match &dir {
             None => addgame::roots(),
-            Some(d) => addgame::list_dir(d),
+            Some(d) => addgame::list_dir(d, images),
         };
         let mut items: Vec<PickItem> = vec![];
         if dir.is_some() {
@@ -52,6 +55,7 @@ impl Shell {
         }
         items.extend(entries.iter().map(|e| item(&tr(&e.label), &e.sub, e.glyph)));
         let hint = match &dir {
+            None if images => tr("Choisissez le dossier puis l'image (PNG ou JPEG)"),
             None => tr("Choisissez le dossier puis l'exécutable du jeu (.exe, ou script .bat, .cmd, .ps1)"),
             Some(d) => d.display().to_string(),
         };
@@ -60,11 +64,13 @@ impl Shell {
             Some(d) => PickMode::Dir(d),
         };
         *self.pick_entries.borrow_mut() = entries;
-        self.pick_show(tr("Ajouter un jeu"), hint, items);
+        let title = if images { tr("Image personnelle") } else { tr("Ajouter un jeu") };
+        self.pick_show(title, hint, items);
     }
 
     /// Liste des jeux cachés : en choisir un le réaffiche.
     pub fn pick_hidden(&self, hidden: Vec<(String, String, String)>) {
+        self.art_clear();
         let items: Vec<PickItem> = hidden.iter().map(|(_, name, store)| item(name, if store.is_empty() { "" } else { store }, "\u{E7B3}")).collect();
         *self.pick_ids.borrow_mut() = hidden.into_iter().map(|(id, _, _)| id).collect();
         *self.pick_mode.borrow_mut() = PickMode::Hidden;
@@ -79,7 +85,12 @@ impl Shell {
             PickMode::Identify => 2,
             PickMode::Hidden => 3,
             PickMode::Sounds(_) => 4,
+            PickMode::Art => 5,
         };
+        if mode == 5 {
+            self.art_grid_pick(i);
+            return;
+        }
         if mode == 4 {
             let music = matches!(&*self.pick_mode.borrow(), PickMode::Sounds(true));
             self.sound_pick(i, music);
@@ -109,19 +120,25 @@ impl Shell {
         let Some((path, is_dir)) = self.pick_entries.borrow().get(idx).map(|e| (e.path.clone(), e.is_dir)) else { return };
         if is_dir {
             self.show_browse(Some(path));
+        } else if self.art_browsing() {
+            self.art_file_pick(&path);
         } else {
             self.start_identify(path);
         }
     }
 
     pub fn pick_back(&self) {
+        if matches!(&*self.pick_mode.borrow(), PickMode::Art | PickMode::Root) && self.art_pick.borrow().is_some() {
+            self.art_back();
+            return;
+        }
         // None : fermer ; Some(None) : racine ; Some(Some(dossier)) : dossier parent.
         let target: Option<Option<PathBuf>> = match &*self.pick_mode.borrow() {
             PickMode::Root => None,
             PickMode::Dir(d) => Some(d.parent().map(Path::to_path_buf).filter(|p| p.parent().is_some())),
             PickMode::Identify if self.identify_target.borrow().is_some() => None,
             PickMode::Identify => Some(self.identify_exe.borrow().as_ref().and_then(|e| e.parent().map(Path::to_path_buf))),
-            PickMode::Hidden => None,
+            PickMode::Hidden | PickMode::Art => None,
             PickMode::Sounds(_) => None,
         };
         *self.identify_target.borrow_mut() = None;
@@ -144,6 +161,7 @@ impl Shell {
 
     /// Cherche le jeu dans les boutiques pour récupérer son nom exact et ses visuels.
     pub fn run_identify(&self, title: String) {
+        self.art_clear();
         *self.pick_mode.borrow_mut() = PickMode::Identify;
         let gen = self.pick_gen.get() + 1;
         self.pick_gen.set(gen);

@@ -627,6 +627,12 @@ export component App inherits Window {
     in property <[PickItem]> pick-items;
     in property <string> pick-title;
     in property <string> pick-hint;
+    // Sélecteur en grille d'images (visuels d'un jeu) : 0 liste, 1 jaquettes, 2 fonds, 3 logos.
+    in property <int> pick-grid: 0;
+    property <int> pick-gcols: pick-grid == 1 ? 7 : pick-grid == 2 ? 3 : 4;
+    property <int> pick-grows: pick-grid == 1 ? 2 : 4;
+    property <length> pick-gw: pick-grid == 1 ? 300px : pick-grid == 2 ? 740px : 560px;
+    property <length> pick-gh: pick-grid == 1 ? 450px : pick-grid == 2 ? 240px : 220px;
     in-out property <int> psel: 0;
     in property <int> unread;
     in property <string> toast-title;
@@ -890,7 +896,16 @@ export component App inherits Window {
             else if (a == 5) { zone = 0; }
             else if (a == 7) { viewsel = 0; zone = 14; }
         } else if (zone == 6) {
-            if (a == 0) { psel = step(psel, pick-items.length, -1); }
+            if (pick-grid > 0) {
+                if (a == 0 && psel >= pick-gcols) { psel -= pick-gcols; }
+                else if (a == 1 && psel + pick-gcols < pick-items.length) { psel += pick-gcols; }
+                else if (a == 1 && floor(psel / pick-gcols) < floor((pick-items.length - 1) / pick-gcols)) { psel = pick-items.length - 1; }
+                else if (a == 2 && psel > 0) { psel -= 1; }
+                else if (a == 3 && psel + 1 < pick-items.length) { psel += 1; }
+                else if (a == 4) { pick(psel); }
+                else if (a == 5) { pick-back(); }
+            }
+            else if (a == 0) { psel = step(psel, pick-items.length, -1); }
             else if (a == 1) { psel = step(psel, pick-items.length, 1); }
             else if (a == 4) { pick(psel); }
             else if (a == 5) { pick-back(); }
@@ -3159,8 +3174,42 @@ export component App inherits Window {
             overflow: elide;
         }
         for it[i] in pick-items: Rectangle {
+            property <int> grow: floor(i / pick-gcols) - max(0, floor(psel / pick-gcols) - pick-grows + 1);
+            visible: pick-grid > 0 && grow >= 0 && grow < pick-grows;
+            x: 120px + mod(i, pick-gcols) * (pick-gw + 24px);
+            y: 240px + grow * (pick-gh + 24px);
+            width: pick-gw;
+            height: pick-gh;
+            border-radius: Theme.r-lg;
+            clip: true;
+            background: pick-grid == 3 ? #2b303c : Theme.glass;
+            Image {
+                x: pick-grid == 3 ? 20px : 0px;
+                y: pick-grid == 3 ? 20px : 0px;
+                width: parent.width - 2 * self.x;
+                height: parent.height - 2 * self.y;
+                source: it.art;
+                image-fit: pick-grid == 3 ? contain : cover;
+            }
+            if it.art.width == 0: VerticalLayout {
+                alignment: center;
+                spacing: 16px;
+                Text { text: it.glyph; font-family: Theme.icons; font-size: 56px; color: Theme.text; horizontal-alignment: center; }
+                Text { text: it.label; font-size: 28px; font-weight: 600; color: Theme.text; horizontal-alignment: center; wrap: word-wrap; }
+                if it.sub != "": Text { text: it.sub; font-size: 22px; color: Theme.dim; horizontal-alignment: center; }
+            }
+            Rectangle {
+                border-radius: Theme.r-lg;
+                border-width: i == psel ? 6px : 0px;
+                border-color: Theme.text;
+            }
+            TouchArea {
+                clicked => { root.psel = i; root.pick(i); }
+            }
+        }
+        for it[i] in pick-items: Rectangle {
             property <int> pos: i - max(0, psel - 8);
-            visible: pos >= 0 && pos < 9;
+            visible: pick-grid == 0 && pos >= 0 && pos < 9;
             x: 120px;
             y: 230px + pos * 108px;
             width: parent.width - 240px;

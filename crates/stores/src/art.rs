@@ -14,6 +14,7 @@ pub fn clear_art(id: &str) {
         return;
     }
     for kind in ["cover", "hero", "logo"] {
+        let _ = std::fs::remove_file(assets_dir().join(id).join(format!(".user-{kind}")));
         for ext in ["png", "jpg", "jpeg"] {
             let _ = std::fs::remove_file(assets_dir().join(id).join(format!("{kind}.{ext}")));
         }
@@ -153,7 +154,7 @@ pub fn ensure_art_for(id: &str, title: &str, art: &crate::Art, sgdb_key: Option<
     }
     let mut added = false;
     for (kind, urls) in [("cover", &art.cover), ("hero", &art.hero), ("logo", &art.logo)] {
-        if !redo && asset(id, kind).is_some() {
+        if (!redo && asset(id, kind).is_some()) || user_art(id, kind) {
             continue;
         }
         let mut candidates: Vec<String> = vec![];
@@ -244,6 +245,88 @@ pub fn save_art(id: &str, offer: &crate::Offer) -> bool {
         }
     }
     added
+}
+
+/// Choix proposé par SteamGridDB pour un visuel : image pleine et miniature.
+pub struct ArtChoice {
+    pub url: String,
+    pub thumb: String,
+}
+
+/// Visuels SteamGridDB disponibles pour un jeu (`kind` : `cover`, `hero` ou `logo`), les plus appréciés d'abord.
+pub fn sgdb_choices(id: &str, title: &str, kind: &str, key: &str) -> Result<Vec<ArtChoice>, ()> {
+    let Some(sg) = sgdb_find(id, title, key)? else { return Ok(vec![]) };
+    let (path, dims) = match kind {
+        "cover" => ("grids", "&dimensions=600x900,342x482,660x930"),
+        "hero" => ("heroes", ""),
+        _ => ("logos", ""),
+    };
+    let h = [("Authorization", sg.auth.as_str())];
+    let j = http::get_json(&format!("https://www.steamgriddb.com/api/v2/{path}/game/{}?mimes=image/png,image/jpeg{dims}", sg.id), &h).ok_or(())?;
+    Ok(j["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| Some(ArtChoice { url: d["url"].as_str()?.to_string(), thumb: d["thumb"].as_str().or(d["url"].as_str())?.to_string() }))
+        .take(40)
+        .collect())
+}
+
+/// Miniature mise en cache (sélecteur de visuels) ; chemin local.
+pub fn fetch_thumb(url: &str) -> Option<PathBuf> {
+    fetch_image(url)
+}
+
+fn limit(kind: &str) -> (u32, u32) {
+    match kind {
+        "hero" => (3840, 2160),
+        "logo" => (1000, 400),
+        _ => (720, 1080),
+    }
+}
+
+/// Visuel choisi par l'utilisateur : il n'est plus remplacé automatiquement.
+fn store_user(id: &str, kind: &str, data: Vec<u8>, ext: &str) -> bool {
+    let dir = assets_dir().join(id);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    for old in ["png", "jpg", "jpeg"] {
+        let _ = std::fs::remove_file(dir.join(format!("{kind}.{old}")));
+    }
+    std::fs::write(dir.join(format!("{kind}.{ext}")), data).is_ok() && std::fs::write(dir.join(format!(".user-{kind}")), "1").is_ok()
+}
+
+/// Télécharge et enregistre le visuel choisi (bloquant).
+pub fn set_art_url(id: &str, kind: &str, url: &str) -> bool {
+    download(url, limit(kind)).is_some_and(|(data, ext)| store_user(id, kind, data, ext))
+}
+
+/// Image personnelle (PNG ou JPEG) comme visuel (bloquant).
+pub fn set_art_file(id: &str, kind: &str, path: &std::path::Path) -> bool {
+    let Ok(data) = std::fs::read(path) else { return false };
+    let Some(ext) = extension(&data) else { return false };
+    let (data, ext) = shrink(data, ext, limit(kind));
+    store_user(id, kind, data, ext)
+}
+
+/// Retour au choix automatique pour un visuel (`None` : tous) : le prochain passage de
+/// `ensure_art_for` le retélécharge (SteamGridDB d'abord, s'il y a une clé).
+pub fn reset_art(id: &str, kind: Option<&str>) {
+    let dir = assets_dir().join(id);
+    for k in kind.map(|k| vec![k]).unwrap_or_else(|| vec!["cover", "hero", "logo"]) {
+        let _ = std::fs::remove_file(dir.join(format!(".user-{k}")));
+        for ext in ["png", "jpg", "jpeg"] {
+            let _ = std::fs::remove_file(dir.join(format!("{k}.{ext}")));
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(".sgdb"));
+    let _ = std::fs::remove_file(dir.join(".noart"));
+}
+
+/// Le visuel a-t-il été choisi par l'utilisateur ?
+pub fn user_art(id: &str, kind: &str) -> bool {
+    assets_dir().join(id).join(format!(".user-{kind}")).exists()
 }
 
 /// Dossier des visuels d'un jeu (créé au besoin par l'appelant).

@@ -24,6 +24,10 @@ pub enum Act {
     /// Option de lancement Steam choisie : (jeu, arguments, exécutable éventuel).
     LaunchOption(String, String, Option<String>),
     Reart(String),
+    /// Menu « Visuels » d'un jeu, puis choix d'un visuel (`cover`, `hero`, `logo`) ou retour à l'automatique.
+    Visuals(String),
+    ArtKind(String, &'static str),
+    ArtReset(String),
     Hide(String),
     Uninstall(String),
     ConfirmUninstall(String),
@@ -71,7 +75,7 @@ impl Shell {
         } else {
             v.push((tr(if running { "Reprendre" } else { "Jouer" }), Act::Launch(g.id.clone())));
             v.push((tr("Modifier le nom"), Act::Rename(g.id.clone())));
-            v.push((tr("Changer le visuel"), Act::Reart(g.id.clone())));
+            v.push((tr("Visuels"), Act::Visuals(g.id.clone())));
             let args = if g.user_args.trim().is_empty() { tr("Arguments de lancement") } else { format!("{} ({})", tr("Arguments de lancement"), g.user_args.trim()) };
             v.push((args, Act::Args(g.id.clone())));
             // Jeux Steam : options de lancement publiées par Steam (dont, souvent, « sans launcher »).
@@ -181,6 +185,9 @@ impl Shell {
                 self.run_identify(name);
                 self.ui.set_zone(6);
             }
+            Act::Visuals(id) => self.visuals_menu(&id, back),
+            Act::ArtKind(id, kind) => self.art_grid(id, kind, back),
+            Act::ArtReset(id) => self.art_reset_all(&id, back),
             Act::Hide(id) => {
                 let Some((name, now_hidden)) = self.games.borrow().iter().find(|g| g.id == id).map(|g| (g.name.clone(), !g.hidden)) else { return };
                 self.set_hidden(&id, now_hidden);

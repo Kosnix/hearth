@@ -143,6 +143,7 @@ fn fetch_catalog() -> Vec<Pack> {
 impl Shell {
     /// Sélecteur de packs (sons ou musiques) : tout le catalogue DeckThemes, du plus téléchargé au moins téléchargé.
     pub fn sound_picker(&self, music: bool) {
+        self.art_clear();
         *self.pick_mode.borrow_mut() = crate::addflow::PickMode::Sounds(music);
         let title = tr(if music { "Packs de musique" } else { "Packs de sons" });
         if self.sound_catalog.borrow().is_empty() {
