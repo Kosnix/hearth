@@ -199,6 +199,8 @@ fn elevated() {
         (Some("winget"), Some(id)) if ALLOWED_WINGET.contains(&id) => {
             let out = Command::new("winget")
                 .args(["install", "-e", "--id", id, "--silent", "--accept-package-agreements", "--accept-source-agreements"])
+                // Sans fenêtre de console par-dessus la console Hearth.
+                .creation_flags(NO_WINDOW)
                 .output();
             match out {
                 Ok(o) if o.status.success() => Ok(()),

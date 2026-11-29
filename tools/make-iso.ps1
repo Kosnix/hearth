@@ -30,7 +30,7 @@ if (-not $Out) { $Out = (Join-Path (Get-Location) 'dist\Hearth-Windows.iso') }
 
 function Invoke-Native([string]$cmd) { cmd /c "$cmd 2>&1" | Out-Host; if ($LASTEXITCODE) { throw "$cmd : code $LASTEXITCODE" } }
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) { throw "Lancer ce script dans un PowerShell administrateur." }
 if (-not (Test-Path $SourceIso)) { throw "ISO introuvable : $SourceIso" }
 
