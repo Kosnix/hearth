@@ -236,6 +236,43 @@ pub mod power {
         let kind = if sleep { "standby-timeout-ac" } else { "monitor-timeout-ac" };
         command_output(&format!("powercfg /change {kind} {minutes}"));
     }
+
+    /// Redémarre (`restart`) ou éteint le PC tout de suite, sans délai ni avertissement de Windows et sans
+    /// l'écran « des applications empêchent le redémarrage » (applications de la session fermées d'office).
+    pub fn shutdown(restart: bool) -> bool {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
+        use windows::Win32::System::Shutdown::{InitiateShutdownW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHUTDOWN_FORCE_OTHERS, SHUTDOWN_FORCE_SELF, SHUTDOWN_POWEROFF, SHUTDOWN_RESTART};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut tok = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).is_ok() {
+                let mut luid = LUID::default();
+                if LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut luid).is_ok() {
+                    let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+                    let _ = AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None);
+                }
+                let _ = CloseHandle(tok);
+            }
+            let kind = if restart { SHUTDOWN_RESTART } else { SHUTDOWN_POWEROFF };
+            InitiateShutdownW(PCWSTR::null(), PCWSTR::null(), 0, kind | SHUTDOWN_FORCE_SELF | SHUTDOWN_FORCE_OTHERS, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) == 0
+        }
+    }
+
+    /// Veille prolongée disponible (fichier d'hibernation présent ; `powercfg /hibernate on` sinon).
+    pub fn hibernate_available() -> bool {
+        use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+        let mut c = SYSTEM_POWER_CAPABILITIES::default();
+        let ok = unsafe { GetPwrCapabilities(&mut c) };
+        ok && c.SystemS4 && c.HiberFilePresent
+    }
+
+    pub fn hibernate() {
+        unsafe {
+            let _ = windows::Win32::System::Power::SetSuspendState(true, false, false);
+        }
+    }
 }
 
 pub mod about {

@@ -105,8 +105,8 @@ impl Shell {
     }
 
     /// Après confirmation (menu ou notification épinglée) : télécharge l'installateur — progression
-    /// visible dans Téléchargements, comme un jeu — puis le lance en mode silencieux (il redémarre le
-    /// PC une fois l'installation faite ; Hearth, shell de la session, se relance tout seul après).
+    /// visible dans Téléchargements, comme un jeu — puis le lance en mode silencieux (il ferme Hearth,
+    /// installe, puis relance Hearth ; le PC n'est pas redémarré).
     pub fn hearth_update_install(&self) {
         if self.hearth_dl.borrow().is_some() {
             return; // déjà en cours
@@ -130,7 +130,7 @@ impl Shell {
                     s.hearth_dl_timer.stop();
                     *s.hearth_dl.borrow_mut() = None;
                     if started {
-                        s.push_notif("Hearth", &tr("Installation en cours… (redémarrage à la fin)"));
+                        s.push_notif("Hearth", &tr("Installation en cours… (Hearth va redémarrer)"));
                         // La notification épinglée a fait son office : l'installateur silencieux prend le relais.
                         s.notifs.set_vec(s.notifs.iter().filter(|n| !n.pinned).collect::<Vec<Notif>>());
                         s.update_unread();

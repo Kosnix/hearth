@@ -3573,8 +3573,11 @@ pub(crate) fn power_do(a: i32) {
         0 => unsafe {
             let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
         },
-        1 => drop(Command::new("shutdown").args(["/r", "/t", "0"]).spawn()),
-        2 => drop(Command::new("shutdown").args(["/s", "/t", "0"]).spawn()),
+        1 | 2 => {
+            if !system::power::shutdown(a == 1) {
+                drop(Command::new("shutdown").args([if a == 1 { "/r" } else { "/s" }, "/f", "/t", "0"]).spawn());
+            }
+        }
         // Le superviseur relance la console (même code que le changement de profil).
         3 => {
             wm::cursor::restore();
