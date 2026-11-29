@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const TASK: &str = "HearthElevated";
 const NO_WINDOW: u32 = 0x0800_0000;
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hearth").join("elevated")
 }
 
@@ -39,6 +39,11 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Envoie une opération (`winget <id>`) à l'assistant élevé et attend son résultat (bloquant).
 pub fn request(op: &str) -> Result<(), String> {
+    request_for(op, 1800)
+}
+
+/// Comme `request`, avec un délai d'attente donné (mises à jour Windows : plusieurs heures possibles).
+pub fn request_for(op: &str, secs: u64) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -49,7 +54,7 @@ pub fn request(op: &str) -> Result<(), String> {
         return Err("assistant administrateur indisponible".into());
     }
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(1800) {
+    while t0.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_secs(2));
         if let Ok(r) = std::fs::read_to_string(d.join("result.txt")) {
             let r = r.trim_start_matches('\u{feff}').trim().to_string();

@@ -41,6 +41,9 @@ pub enum RowAct {
     UpdateAll,
     Item(String),
     Outdated(String),
+    /// Mises à jour de Windows : installer (ou relancer la recherche).
+    Windows,
+    WinReboot,
 }
 
 impl Shell {
@@ -327,6 +330,7 @@ impl Shell {
 
     /// Cherche les mises à jour des jeux installés par SteamCMD (en tâche de fond).
     pub fn check_updates(&self, manual: bool) {
+        self.wu_check(manual);
         let Some(user) = self.scmd_user() else {
             if manual {
                 self.push_notif(&tr("Téléchargements"), &tr("Connectez-vous à Steam (Réglages > Comptes) pour gérer les mises à jour"));
@@ -427,6 +431,8 @@ impl Shell {
         if let Some(pct) = self.hearth_dl_pct() {
             rows.push((row("Hearth".into(), format!("{pct:.0} %"), pct as i32, 0), RowAct::Item("hearth-update".into())));
         }
+        let (wu, wu_badge) = self.wu_rows();
+        rows.extend(wu);
         for d in dl.iter().filter(|d| matches!(d.state, DlState::Active | DlState::Queued)) {
             let (status, pct) = if d.state == DlState::Active { (active_status(d), d.pct as i32) } else { (tr("En attente"), -1) };
             let mut r = row(d.name.clone(), status, pct, 0);
@@ -444,7 +450,7 @@ impl Shell {
             let kind = if matches!(d.state, DlState::Failed(_)) { 4 } else { 2 };
             rows.push((row(d.name.clone(), status, -1, kind), RowAct::Item(d.appid.clone())));
         }
-        let badge = dl.iter().filter(|d| matches!(d.state, DlState::Active | DlState::Queued)).count() + outdated.len();
+        let badge = dl.iter().filter(|d| matches!(d.state, DlState::Active | DlState::Queued)).count() + outdated.len() + wu_badge;
         self.ui.set_dl_badge(badge as i32);
         self.ui.set_dl_done(dl.iter().any(|d| matches!(d.state, DlState::Done | DlState::Failed(_))));
         // Espace libre du disque où vont les jeux installés par Hearth.
@@ -463,6 +469,8 @@ impl Shell {
         let Some(act) = self.dl_acts.borrow().get(i).cloned() else { return };
         match act {
             RowAct::Search => self.check_updates(true),
+            RowAct::Windows => self.wu_pick(false),
+            RowAct::WinReboot => self.wu_pick(true),
             RowAct::UpdateAll => {
                 let all = self.updates.borrow().clone();
                 let n = all.len();

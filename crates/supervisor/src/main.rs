@@ -227,6 +227,11 @@ fn elevated() {
         // pour la console Hearth (`<chemin de hearth-shell.exe>`).
         (Some("hidhide-on"), Some(shell)) if shell.to_lowercase().ends_with("hearth-shell.exe") && std::path::Path::new(shell).is_file() => hidhide_on(shell),
         (Some("hidhide-off"), _) => hidhide(&["--cloak-off"]).map(|_| ()),
+        (Some("wu-install"), _) => windows_update(&dir),
+        (Some("hibernate-on"), _) => {
+            let ok = Command::new("powercfg").args(["/hibernate", "on"]).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+            if ok { Ok(()) } else { Err("veille prolongée refusée par Windows".into()) }
+        }
         _ => Err("opération refusée".into()),
     };
     let text = match res {
@@ -234,6 +239,33 @@ fn elevated() {
         Err(e) => format!("error: {e}"),
     };
     let _ = fs::write(dir.join("result.txt"), text);
+}
+
+/// Télécharge et installe une à une les mises à jour logicielles de Windows Update (API COM de
+/// Windows, sans fenêtre) ; progression « k/n|titre » dans `progress.txt` pour l'écran Téléchargements.
+/// Le redémarrage éventuel est laissé à l'utilisateur.
+fn windows_update(dir: &std::path::Path) -> Result<(), String> {
+    let progress = dir.join("progress.txt");
+    let ps = format!(
+        "$ErrorActionPreference='Stop'; $p='{}'; \
+         try {{ $s=New-Object -ComObject Microsoft.Update.Session; $s.ClientApplicationID='Hearth'; $r=$s.CreateUpdateSearcher().Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\") }} catch {{ exit -1 }}; \
+         $n=$r.Updates.Count; $k=0; $fail=0; \
+         foreach($u in $r.Updates){{ $k++; Set-Content -Path $p -Value \"$k/$n|$($u.Title)\" -Encoding UTF8; \
+           try {{ if(-not $u.EulaAccepted){{$u.AcceptEula()}}; \
+             $c=New-Object -ComObject Microsoft.Update.UpdateColl; [void]$c.Add($u); \
+             $d=$s.CreateUpdateDownloader(); $d.Updates=$c; [void]$d.Download(); \
+             $i=$s.CreateUpdateInstaller(); $i.Updates=$c; $res=$i.Install(); if($res.ResultCode -ne 2 -and $res.ResultCode -ne 3){{$fail++}} \
+           }} catch {{ $fail++ }} }}; \
+         Remove-Item $p -ErrorAction SilentlyContinue; exit $fail",
+        progress.display()
+    );
+    let st = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps]).creation_flags(NO_WINDOW).status().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&progress);
+    match st.code() {
+        Some(0) => Ok(()),
+        Some(n) if n > 0 => Err(format!("{n} mise(s) à jour en échec")),
+        _ => Err("recherche Windows Update impossible".into()),
+    }
 }
 
 /// Outil en ligne de commande de HidHide (pilote de masquage de manettes, Nefarius).

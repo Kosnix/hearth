@@ -26,6 +26,7 @@ mod profiles;
 mod scmd;
 mod sounds;
 mod selfupdate;
+mod winupd;
 mod playtime;
 mod prefs;
 mod settings;
@@ -180,6 +181,7 @@ struct Shell {
     dl_acts: RefCell<Vec<scmd::RowAct>>,
     scmd_proc: RefCell<Option<stores::steamcmd::Pending>>,
     updates: RefCell<Vec<String>>,
+    wu: RefCell<winupd::Wu>,
     hearth_update: RefCell<Option<(String, String)>>,
     hearth_prompted: Cell<bool>,
     /// Dernière vérification de mise à jour de Hearth : `None` jamais faite, `Some(false)` GitHub injoignable.
@@ -391,6 +393,7 @@ fn main() -> Result<(), slint::PlatformError> {
         dl_acts: RefCell::new(vec![]),
         scmd_proc: RefCell::new(None),
         updates: RefCell::new(vec![]),
+        wu: RefCell::new(Default::default()),
         hearth_update: RefCell::new(None),
         hearth_prompted: Cell::new(false),
         hearth_checked: Cell::new(None),
@@ -681,8 +684,8 @@ fn main() -> Result<(), slint::PlatformError> {
     SHELL.with(|s| *s.borrow_mut() = Some(shell.clone()));
     // Pilote de manette Xbox virtuelle (ViGEmBus) : installé automatiquement s'il manque (un seul essai).
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
-    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox).
-    let marker = stores::base_dir().join("helper-v4.done");
+    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée.
+    let marker = stores::base_dir().join("helper-v5.done");
     if !marker.exists() && oobe::is_done() {
         // Marqueur global (tous profils), posé avant la tentative : jamais plus d'une invite par version.
         let _ = std::fs::write(&marker, "1");
@@ -933,7 +936,7 @@ impl Shell {
     /// Veille / redémarrer / éteindre (panneau Alimentation) : confirmation seulement si un
     /// téléchargement ou un jeu est en cours (il serait interrompu).
     fn power_ask(&self, a: i32) {
-        let dl = self.dl.borrow().iter().any(|d| matches!(d.state, scmd::DlState::Active | scmd::DlState::Queued)) || self.hearth_dl.borrow().is_some();
+        let dl = self.dl.borrow().iter().any(|d| matches!(d.state, scmd::DlState::Active | scmd::DlState::Queued)) || self.hearth_dl.borrow().is_some() || self.wu_busy();
         let game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some();
         if !dl && !game {
             power_do(a);
@@ -3543,7 +3546,7 @@ fn timed_ms(what: &str, ms: f64) {
 /// clés de `settings.json` abandonnées. Liste fermée : rien d'autre n'est touché.
 fn cleanup_obsolete() {
     let base = stores::base_dir();
-    let mut files: Vec<String> = ["guide.txt", "nav.log", "tick.log", "zone.log", "hotkey-got.log", "scale-debug.log", "helper-v2.done", "lang.log"].iter().map(|s| s.to_string()).collect();
+    let mut files: Vec<String> = ["guide.txt", "nav.log", "tick.log", "zone.log", "hotkey-got.log", "scale-debug.log", "helper-v2.done", "helper-v3.done", "helper-v4.done", "lang.log"].iter().map(|s| s.to_string()).collect();
     files.extend((0..8).map(|i| format!("hotkey-{i}.log")));
     for f in files {
         let _ = std::fs::remove_file(base.join(f));

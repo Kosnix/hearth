@@ -413,14 +413,39 @@ pub mod updates {
     }
 
     fn search(query: &str) -> Result<i32, String> {
+        titles(query).map(|t| t.len() as i32)
+    }
+
+    /// Titres des mises à jour logicielles en attente (affichées dans Téléchargements).
+    pub fn list() -> Result<Vec<String>, String> {
+        titles("IsInstalled=0 and Type='Software' and IsHidden=0")
+    }
+
+    fn titles(query: &str) -> Result<Vec<String>, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let s: IUpdateSession = CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-            let r = s
+            let u = s
                 .CreateUpdateSearcher()
                 .and_then(|u| u.Search(&BSTR::from(query)))
+                .and_then(|r| r.Updates())
                 .map_err(|e| e.to_string())?;
-            r.Updates().and_then(|u| u.Count()).map_err(|e| e.to_string())
+            let n = u.Count().map_err(|e| e.to_string())?;
+            Ok((0..n).filter_map(|i| u.get_Item(i).and_then(|x| x.Title()).ok().map(|t| t.to_string())).collect())
+        }
+    }
+
+    /// Windows attend un redémarrage pour terminer des mises à jour installées.
+    pub fn reboot_required() -> bool {
+        use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+        let key = windows::core::HSTRING::from(r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired");
+        let mut h = HKEY::default();
+        unsafe {
+            let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &key, Some(0), KEY_READ, &mut h).is_ok();
+            if ok {
+                let _ = RegCloseKey(h);
+            }
+            ok
         }
     }
 }
