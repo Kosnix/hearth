@@ -4,3 +4,6 @@ crates/overlay-hook/target
 .DS_Store
 
 dist/
+/tools/iso/cache/
+/tools/iso/extras/
+*.iso

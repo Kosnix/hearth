@@ -38,6 +38,7 @@ Secours si l'interface ne s'affiche pas : Ctrl+Alt+Suppr → Gestionnaire des t�
 ## Utilisation
 
 - Manette Xbox : croix/stick = naviguer, A = valider, B = retour, Guide = accueil. DualSense/DualShock 4 : ✕ = valider, ○ = retour, PS = accueil. Clavier : flèches, Entrée, Échap, Début.
+- Dans les jeux, les manettes PlayStation sont vues comme des manettes Xbox (XInput, pilotes libres ViGEmBus et HidHide, installés par Hearth) : vibrations transmises, numéro de joueur sur la DualSense, pavé tactile = Back.
 - **Bureau** (icône du bas) : ouvre le bureau Windows. Le raccourci « Mode console » du bureau (`hearth.exe console`) ramène à la console.
 - Jeux (provisoire, avant les boutiques) : `%LOCALAPPDATA%\Hearth\games.json`
 

@@ -344,6 +344,7 @@ pub mod pads {
         pub charging: bool,
         pub id: String,
         pub vendor: u16,
+        pub product: u16,
     }
 
     /// Identifiant Sony : utile pour repérer la manette virtuelle Xbox 360 que Hearth crée lui-même
@@ -351,6 +352,14 @@ pub mod pads {
     pub const SONY_VENDOR: u16 = 0x054C;
     /// Identifiant Microsoft (Xbox) : celui de cette manette virtuelle.
     pub const XBOX_VENDOR: u16 = 0x045E;
+    /// Produit « Xbox 360 filaire » : celui de nos copies virtuelles (et de rares vraies manettes 360).
+    pub const X360_PRODUCT: u16 = 0x028E;
+
+    /// Pilote ViGEmBus (manettes Xbox virtuelles) installé.
+    pub fn vigem_installed() -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("sc").args(["query", "ViGEmBus"]).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success())
+    }
 
     /// Manettes connectées, dans l'ordre où Windows les signale (voir `shell::settings::ordered_pads`
     /// pour l'ordre choisi par l'utilisateur, qui filtre aussi la manette virtuelle).
@@ -368,7 +377,8 @@ pub mod pads {
                         });
                         // Stable d'une session à l'autre pour la même manette (branchement/appairage) ; à défaut, le nom.
                         let id = c.NonRoamableId().map(|s| s.to_string()).unwrap_or_else(|_| name.clone());
-                        Some(Pad { name, battery, charging: false, id, vendor })
+                        let product = c.HardwareProductId().unwrap_or(0);
+                        Some(Pad { name, battery, charging: false, id, vendor, product })
                     })
                     .collect()
             })
@@ -643,6 +653,7 @@ pub mod drivers {
 }
 
 pub mod admin;
+pub mod hidhide;
 pub mod dualsense;
 pub mod sfx;
 mod extra;

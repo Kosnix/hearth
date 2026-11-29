@@ -18,7 +18,7 @@ use windows::Gaming::Input::{GameControllerSwitchPosition as Hat, Gamepad, Gamep
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XInputSetState, XINPUT_STATE, XINPUT_VIBRATION};
 use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
 
 /// L'ordre (valeurs entières) est partagé avec l'UI Slint (`nav(int)`).
@@ -139,7 +139,7 @@ pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
             // double lecture. Seul son emplacement XInput est écarté — les vraies manettes Xbox branchées en
             // même temps restent utilisables (Windows.Gaming.Input, qui ne distingue pas la copie, est laissé de côté).
             let sony = read_sony();
-            let other = if xpad::present() { xinput.read(xpad::virtual_slot()) } else { read_wgi() | xinput.read(None) };
+            let other = if xpad::present() { xinput.read(&xpad::virtual_slots()) } else { read_wgi() | xinput.read(&[]) };
             if sony != 0 {
                 LAST_PAD.store(1, Ordering::Relaxed);
             } else if other != 0 {
@@ -362,14 +362,14 @@ struct XInput {
 }
 
 impl XInput {
-    /// `skip` : emplacement à ignorer (copie virtuelle d'une manette Sony).
-    fn read(&mut self, skip: Option<u32>) -> u16 {
+    /// `skip` : emplacements à ignorer (copies virtuelles des manettes Sony).
+    fn read(&mut self, skip: &[u32]) -> u16 {
         // Interroger un emplacement vide est lent : on ne le refait qu'une fois par seconde.
         self.tick = self.tick.wrapping_add(1);
         let retry = self.tick.is_multiple_of(100);
         let mut bits = 0;
         for i in 0..4 {
-            if skip == Some(i as u32) || (!self.connected[i] && !retry) {
+            if skip.contains(&(i as u32)) || (!self.connected[i] && !retry) {
                 continue;
             }
             let mut st = XINPUT_STATE::default();
@@ -405,8 +405,8 @@ fn stick(x: f64, y: f64) -> u16 {
     }
 }
 
-/// Manette Sony choisie comme « principale » (Réglages > Manettes) : celle transmise aux jeux quand
-/// plusieurs sont branchées. `None` : la première trouvée, peu importe laquelle.
+/// Manette Sony choisie comme « principale » (Réglages > Manettes) : joueur 1 pour les jeux quand
+/// elle est lue par Windows.Gaming.Input (en HID, ordre de connexion). `None` : ordre de Windows.
 static PRIMARY_PAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn set_primary_pad(id: Option<String>) {
@@ -523,4 +523,37 @@ mod tests {
         assert_eq!(stick(0.55, -0.8), DOWN);
         assert_eq!(stick(0.3, -0.3), 0);
     }
+}
+
+/// Test de vibration (Réglages > Manettes) : vraies manettes Xbox (XInput) et manettes Sony, 0,7 s.
+pub fn test_rumble() {
+    thread::spawn(|| {
+        let virt = xpad::virtual_slots();
+        let real: Vec<u32> = (0..4).filter(|i| !virt.contains(i)).collect();
+        let set = |v: u16| {
+            for &i in &real {
+                let vib = XINPUT_VIBRATION { wLeftMotorSpeed: v, wRightMotorSpeed: v };
+                unsafe { XInputSetState(i, &vib) };
+            }
+            hidpad::test_rumble(v != 0);
+        };
+        set(50_000);
+        thread::sleep(Duration::from_millis(700));
+        set(0);
+    });
+}
+
+/// Nombre de manettes Xbox virtuelles (une par manette Sony transmise aux jeux).
+pub fn virtual_count() -> usize {
+    xpad::virtual_slots().len()
+}
+
+/// Emplacement XInput (joueur 1 à 4, 0-3) des manettes virtuelles, dans l'ordre de branchement.
+pub fn virtual_slots() -> Vec<u32> {
+    xpad::virtual_slots()
+}
+
+/// Nombre de manettes Sony lues directement en HID (changement = manette branchée ou retirée).
+pub fn sony_hid_count() -> usize {
+    hidpad::pads().len()
 }

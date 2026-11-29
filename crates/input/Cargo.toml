@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-vigem-client = "0.1.4"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
 hidapi = { version = "2", default-features = false, features = ["windows-native"] }
 
 [dependencies.windows]

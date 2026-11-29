@@ -55,6 +55,8 @@ fn supervise() {
             cmd.env("HEARTH_BACKEND", "winit-software");
         }
         let code = cmd.status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        // Quelle que soit la sortie : les manettes Sony redeviennent visibles hors de Hearth.
+        hidhide_release();
         // Le shell masque le curseur hors de Hearth : on le rétablit à chaque sortie (plantage, retour au bureau).
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
@@ -161,7 +163,7 @@ fn install() -> Result<String, String> {
 
 const ELEVATED_TASK: &str = "HearthElevated";
 /// Seuls ces paquets winget peuvent être installés par l'assistant administrateur.
-const ALLOWED_WINGET: [&str; 6] = ["Valve.Steam", "EpicGames.EpicGamesLauncher", "GOG.Galaxy", "ViGEm.ViGEmBus", "Microsoft.VCRedist.2015+.x64", "Microsoft.VCRedist.2015+.x86"];
+const ALLOWED_WINGET: [&str; 7] = ["Valve.Steam", "EpicGames.EpicGamesLauncher", "GOG.Galaxy", "ViGEm.ViGEmBus", "Nefarius.HidHide", "Microsoft.VCRedist.2015+.x64", "Microsoft.VCRedist.2015+.x86"];
 
 /// À lancer élevé (un seul consentement UAC) : copie l'assistant dans Program Files (non modifiable
 /// sans droits) et crée la tâche planifiée « privilèges maximum » qui le lance sans invite.
@@ -219,6 +221,10 @@ fn elevated() {
                 if st.is_ok_and(|o| o.status.success()) { Ok(()) } else { Err("règle de pare-feu refusée".into()) }
             }
         }
+        // HidHide : les vraies manettes Sony cachées aux jeux (qui ne voient que leurs copies Xbox), sauf
+        // pour la console Hearth (`<chemin de hearth-shell.exe>`).
+        (Some("hidhide-on"), Some(shell)) if shell.to_lowercase().ends_with("hearth-shell.exe") && std::path::Path::new(shell).is_file() => hidhide_on(shell),
+        (Some("hidhide-off"), _) => hidhide(&["--cloak-off"]).map(|_| ()),
         _ => Err("opération refusée".into()),
     };
     let text = match res {
@@ -226,6 +232,67 @@ fn elevated() {
         Err(e) => format!("error: {e}"),
     };
     let _ = fs::write(dir.join("result.txt"), text);
+}
+
+/// Outil en ligne de commande de HidHide (pilote de masquage de manettes, Nefarius).
+fn hidhide_cli() -> Option<PathBuf> {
+    let pf = env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let dir = PathBuf::from(pf).join("Nefarius Software Solutions").join("HidHide");
+    [dir.join("HidHideCLI.exe"), dir.join("x64").join("HidHideCLI.exe")].into_iter().find(|p| p.is_file())
+}
+
+fn hidhide(args: &[&str]) -> Result<String, String> {
+    let cli = hidhide_cli().ok_or("HidHide non installé")?;
+    let out = Command::new(cli).args(args).creation_flags(NO_WINDOW).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Console autorisée, manettes Sony présentes cachées (USB `VID_054C`, Bluetooth `VID&0002054C`),
+/// masquage activé ; même logique que `system::hidhide::enable` (le superviseur reste sans dépendance lourde).
+fn hidhide_on(shell: &str) -> Result<(), String> {
+    let list = hidhide(&["--dev-gaming"])?;
+    let paths: Vec<String> = list
+        .split("\"deviceInstancePath\"")
+        .skip(1)
+        .filter_map(|part| part.split('"').nth(1))
+        .map(|v| v.replace("\\\\", "\\"))
+        .filter(|p| p.to_uppercase().contains("VID_054C") || p.to_uppercase().contains("VID&0002054C"))
+        .collect();
+    let mut args = vec!["--app-reg", shell];
+    for p in &paths {
+        args.extend(["--dev-hide", p.as_str()]);
+    }
+    args.push("--cloak-on");
+    hidhide(&args).map(|_| ())
+}
+
+/// Le shell s'est arrêté (retour au bureau, plantage, relance) : plus de masquage, sinon les manettes
+/// Sony resteraient invisibles hors de Hearth. Directement si possible, sinon par l'assistant administrateur.
+fn hidhide_release() {
+    if hidhide_cli().is_none() || hidhide(&["--cloak-off"]).is_ok() {
+        return;
+    }
+    let dir = data_dir().join("elevated");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = fs::remove_file(dir.join("result.txt"));
+    if fs::write(dir.join("request.txt"), "hidhide-off").is_err() {
+        return;
+    }
+    let ran = Command::new("schtasks").args(["/run", "/tn", ELEVATED_TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
+    if ran {
+        for _ in 0..50 {
+            if dir.join("result.txt").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 fn uninstall() -> Result<String, String> {

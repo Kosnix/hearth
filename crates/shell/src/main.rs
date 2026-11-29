@@ -113,7 +113,7 @@ struct Shell {
     oobe_step: Cell<i32>,
     oobe_rows: Rc<VecModel<SettingRow>>,
     oobe_content: Cell<usize>,
-    oobe_sys: RefCell<[u8; 4]>,
+    oobe_sys: RefCell<[u8; 5]>,
     kb_oobe_name: Cell<bool>,
     oobe_avatar: Cell<bool>,
     pad_up: Cell<bool>,
@@ -332,7 +332,7 @@ fn main() -> Result<(), slint::PlatformError> {
         oobe_step: Cell::new(-1),
         oobe_rows: Rc::new(VecModel::default()),
         oobe_content: Cell::new(0),
-        oobe_sys: RefCell::new([0; 4]),
+        oobe_sys: RefCell::new([0; 5]),
         kb_oobe_name: Cell::new(false),
         oobe_avatar: Cell::new(false),
         pad_up: Cell::new(false),
@@ -672,7 +672,8 @@ fn main() -> Result<(), slint::PlatformError> {
     SHELL.with(|s| *s.borrow_mut() = Some(shell.clone()));
     // Pilote de manette Xbox virtuelle (ViGEmBus) : installé automatiquement s'il manque (un seul essai).
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
-    let marker = stores::base_dir().join("helper-v3.done");
+    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox).
+    let marker = stores::base_dir().join("helper-v4.done");
     if !marker.exists() && oobe::is_done() {
         // Marqueur global (tous profils), posé avant la tentative : jamais plus d'une invite par version.
         let _ = std::fs::write(&marker, "1");
@@ -685,11 +686,17 @@ fn main() -> Result<(), slint::PlatformError> {
             if !present {
                 let _ = system::install::winget("ViGEm.ViGEmBus");
             }
+            if !system::hidhide::installed() {
+                let _ = system::install::winget("Nefarius.HidHide");
+            }
             // Bibliothèques Visual C++ à jour : les jeux n'ont plus à lancer leur propre installateur (fenêtre + UAC).
             for id in ["Microsoft.VCRedist.2015+.x64", "Microsoft.VCRedist.2015+.x86"] {
                 let _ = system::install::winget(id);
             }
         });
+    }
+    if !desktop_only {
+        spawn_hidhide();
     }
     if !desktop_only {
     input::spawn(|nav| {
@@ -1214,6 +1221,29 @@ impl Shell {
                 self.ui.set_cat(3);
                 self.ui.set_srow(0);
                 self.open_cat(3);
+            }
+            settings::Outcome::PadDrivers => {
+                self.push_notif(&tr("Manettes PlayStation dans les jeux"), &tr("Installation des pilotes…"));
+                std::thread::spawn(|| {
+                    let mut r = Ok(());
+                    if !system::pads::vigem_installed() {
+                        r = system::install::winget("ViGEm.ViGEmBus");
+                    }
+                    if r.is_ok() && !system::hidhide::installed() {
+                        r = system::install::winget("Nefarius.HidHide");
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_shell(|s| {
+                            match r {
+                                Ok(()) => s.push_notif(&tr("Manettes PlayStation dans les jeux"), &tr("Pilotes installés : redémarrez le PC si les manettes ne sont pas reconnues")),
+                                Err(e) => s.push_notif(&tr("Manettes PlayStation dans les jeux"), &e),
+                            }
+                            if s.ui.get_zone() == 3 && s.ui.get_cat() == 4 {
+                                s.open_cat(4);
+                            }
+                        })
+                    });
+                });
             }
             settings::Outcome::Import => self.import_games(),
             settings::Outcome::SoundPicker(music) => self.sound_picker(music),
@@ -3528,4 +3558,30 @@ fn notif_age(secs: u64) -> String {
         s if s < 86_400 => tr("il y a {n} h").replace("{n}", &(s / 3600).to_string()),
         s => tr("il y a {n} j").replace("{n}", &(s / 86_400).to_string()),
     }
+}
+
+/// HidHide : dès qu'une manette Sony a sa copie Xbox (ViGEmBus), la vraie est cachée aux jeux (sinon ils
+/// verraient deux manettes) ; Hearth, sur liste blanche, la lit toujours. Refait à chaque nouvelle
+/// manette (son instance doit être ajoutée à la liste). Le superviseur retire le masquage à l'arrêt.
+fn spawn_hidhide() {
+    std::thread::spawn(|| {
+        let Some(exe) = std::env::current_exe().ok().map(|p| p.display().to_string()) else { return };
+        let mut done = 0usize;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let n = input::sony_hid_count();
+            let wanted = i18n::pref("pads_hide").as_deref() != Some("0");
+            if n == done || n == 0 || !wanted || input::virtual_count() == 0 || !system::hidhide::installed() {
+                if n == 0 {
+                    done = 0;
+                }
+                continue;
+            }
+            let r = system::hidhide::enable(&exe).or_else(|_| system::admin::request(&format!("hidhide-on {exe}")));
+            if let Err(e) = r {
+                eprintln!("HidHide : {e}");
+            }
+            done = n;
+        }
+    });
 }

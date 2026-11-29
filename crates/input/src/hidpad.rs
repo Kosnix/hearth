@@ -32,19 +32,123 @@ pub struct SonyState {
     pub triggers: [f64; 2],
 }
 
-/// Manettes ouvertes et leur dernier état : (chemin HID, état, rapport étendu Bluetooth). Une entrée
-/// existe tant que la lecture fonctionne, même si la manette n'envoie rien de neuf (l'état reste valable).
-static STATES: Mutex<Vec<(String, Option<SonyState>, bool)>> = Mutex::new(Vec::new());
+/// Manette Sony ouverte en HID. Une entrée existe tant que la lecture fonctionne, même si la manette
+/// n'envoie rien de neuf (l'état reste valable).
+struct Pad {
+    path: String,
+    product: u16,
+    state: Option<SonyState>,
+    /// Rapport étendu Bluetooth (0x31 / 0x11) reçu.
+    extended: bool,
+    /// Bluetooth (rapports d'entrée plus courts qu'en USB, sorties avec CRC).
+    bt: bool,
+    /// Ordres de sortie (vibrations, voyants) traités par le fil de lecture de la manette.
+    out: std::sync::mpsc::Sender<Output>,
+    /// Numéro de joueur affiché (voyants), conservé pour les envois suivants (test de vibration).
+    player: u8,
+}
+
+/// Sortie vers une manette : vibrations (moteur fort, moteur faible, 0-255) et numéro de joueur (1-4, 0 : inchangé).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Output {
+    pub large: u8,
+    pub small: u8,
+    pub player: u8,
+}
+
+static STATES: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
 
 /// États des manettes Sony lues en HID, seulement si l'une d'elles est en rapport étendu Bluetooth
 /// — le seul cas où Windows.Gaming.Input est muet. En USB ou en Bluetooth simplifié, il reste la
 /// source (vide renvoyé), comme avant : aucun risque de régression sur ces modes qui fonctionnaient.
 pub fn states() -> Vec<SonyState> {
     let l = STATES.lock().unwrap_or_else(|e| e.into_inner());
-    if !l.iter().any(|(_, s, ext)| *ext && s.is_some()) {
+    if !l.iter().any(|p| p.extended && p.state.is_some()) {
         return vec![];
     }
-    l.iter().filter_map(|(_, s, _)| *s).collect()
+    l.iter().filter_map(|p| p.state).collect()
+}
+
+/// Chaque manette Sony lue en HID, séparément (une manette Xbox virtuelle par manette) :
+/// (chemin, produit, Bluetooth, état). Toutes les manettes ouvertes, quel que soit leur mode.
+pub fn pads() -> Vec<(String, u16, bool, SonyState)> {
+    STATES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|p| p.state.map(|s| (p.path.clone(), p.product, p.bt, s))).collect()
+}
+
+/// Envoie vibrations et numéro de joueur à la manette `path` (sans effet si elle n'est plus là).
+pub fn send(path: &str, o: Output) {
+    if let Some(p) = STATES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|p| p.path == path) {
+        if o.player != 0 {
+            p.player = o.player;
+        }
+        let _ = p.out.send(Output { player: p.player, ..o });
+    }
+}
+
+/// Test de vibration (Réglages > Manettes) : toutes les manettes Sony lues en HID, voyants conservés.
+pub fn test_rumble(on: bool) {
+    let v = if on { 200 } else { 0 };
+    for p in STATES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = p.out.send(Output { large: v, small: v, player: p.player });
+    }
+}
+
+/// Rapport de sortie : vibrations et (DualSense) voyants de joueur, sans toucher au bandeau lumineux.
+/// Formats du pilote Linux `hid-playstation` (documentation du format uniquement).
+fn output_report(product: u16, bt: bool, o: Output) -> Vec<u8> {
+    let ds5 = DUALSENSE.contains(&product);
+    // Voyants de joueur de la DualSense (5 diodes) : 1 = centre, 2 = deux, 3 = trois, 4 = quatre.
+    let leds = match o.player {
+        1 => 0x04,
+        2 => 0x0A,
+        3 => 0x15,
+        4 => 0x1B,
+        _ => 0,
+    };
+    let mut r = if bt { vec![0u8; 78] } else if ds5 { vec![0u8; 63] } else { vec![0u8; 32] };
+    // Début de la partie commune : après l'en-tête (Bluetooth : numéro de rapport + 2 octets).
+    let c = if bt { 3 } else { 1 };
+    if ds5 {
+        r[0] = if bt { 0x31 } else { 0x02 };
+        if bt {
+            r[2] = 0x10;
+        }
+        r[c] = 0x01 | 0x02; // vibration compatible + choix des moteurs
+        r[c + 2] = o.small;
+        r[c + 3] = o.large;
+        if leds != 0 {
+            r[c + 1] = 0x10; // voyants de joueur
+            r[c + 43] = leds;
+        }
+    } else {
+        r[0] = if bt { 0x11 } else { 0x05 };
+        if bt {
+            r[1] = 0xC0; // HID + CRC
+        }
+        r[c] = 0x01; // moteurs seulement (bandeau inchangé)
+        r[c + 3] = o.small;
+        r[c + 4] = o.large;
+    }
+    if bt {
+        let mut seeded = Vec::with_capacity(75);
+        seeded.push(0xA2);
+        seeded.extend_from_slice(&r[..74]);
+        let crc = crc32(&seeded).to_le_bytes();
+        r[74..78].copy_from_slice(&crc);
+    }
+    r
+}
+
+/// CRC-32 standard (IEEE 802.3), attendu en Bluetooth par les manettes Sony.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
 }
 
 /// Recherche des manettes toutes les 2 s, un fil de lecture par manette ouverte.
@@ -60,23 +164,36 @@ pub fn spawn() {
                 .map(|d| (d.path().to_string_lossy().into_owned(), d.product_id()))
                 .collect();
             for (path, product) in found {
-                if STATES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(p, _, _)| *p == path) {
+                if STATES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.path == path) {
                     continue;
                 }
                 let Ok(cpath) = std::ffi::CString::new(path.clone()) else { continue };
                 let Ok(dev) = api.open_path(&cpath) else { continue };
-                STATES.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), None, false));
+                let (tx, rx) = std::sync::mpsc::channel::<Output>();
+                STATES.lock().unwrap_or_else(|e| e.into_inner()).push(Pad { path: path.clone(), product, state: None, extended: false, bt: false, player: 0, out: tx });
                 thread::spawn(move || {
                     let mut buf = [0u8; 128];
+                    let mut bt = false;
+                    let mut last = Output::default();
                     loop {
-                        match dev.read_timeout(&mut buf, 250) {
+                        // Sorties en attente (vibrations, voyants) : seule la plus récente compte.
+                        if let Some(o) = rx.try_iter().last() {
+                            if o != last {
+                                let _ = dev.write(&output_report(product, bt, o));
+                                last = o;
+                            }
+                        }
+                        match dev.read_timeout(&mut buf, 20) {
                             Ok(0) => {}
                             Ok(n) => {
                                 if let Some(s) = parse(product, &buf[..n]) {
                                     let extended = matches!(buf[0], 0x31 | 0x11);
-                                    if let Some(e) = STATES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|(p, _, _)| *p == path) {
-                                        e.1 = Some(s);
-                                        e.2 = extended;
+                                    // USB : rapport complet de 64 octets ; Bluetooth : simplifié (court) ou étendu.
+                                    bt = extended || n < 64;
+                                    if let Some(e) = STATES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|p| p.path == path) {
+                                        e.state = Some(s);
+                                        e.extended = extended;
+                                        e.bt = bt;
                                     }
                                 }
                             }
@@ -84,7 +201,7 @@ pub fn spawn() {
                             Err(_) => break,
                         }
                     }
-                    STATES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| *p != path);
+                    STATES.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.path != path);
                 });
             }
             thread::sleep(Duration::from_secs(2));

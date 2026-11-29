@@ -35,6 +35,9 @@ pub struct Fetched {
     bt_on: Option<bool>,
     bt_paired: Vec<Dev>,
     pads: Vec<system::pads::Pad>,
+    /// Pilotes manettes : ViGEmBus (copies Xbox), HidHide (masquage des vraies manettes Sony).
+    vigem: bool,
+    hidhide: bool,
     wifi_err: String,
     drives: Vec<system::storage::Drive>,
     update: String,
@@ -59,13 +62,16 @@ fn set_pad_order(ids: &[String]) {
 }
 
 pub fn ordered_pads(raw: Vec<system::pads::Pad>) -> Vec<system::pads::Pad> {
-    // La manette Sony branchée a sa propre copie virtuelle Xbox 360 (ViGEmBus, pour les jeux) : Windows la
-    // signale comme une seconde manette, à tort (nom générique, « 100 % » de batterie fictifs). On la cache.
-    let mut rest: Vec<system::pads::Pad> = if raw.iter().any(|p| p.vendor == system::pads::SONY_VENDOR) {
-        raw.into_iter().filter(|p| p.vendor != system::pads::XBOX_VENDOR).collect()
-    } else {
-        raw
-    };
+    // Chaque manette Sony a sa copie virtuelle Xbox 360 (ViGEmBus, pour les jeux) : Windows la signale
+    // comme une manette de plus. On cache autant de « Xbox 360 filaire » qu'il y a de copies, les dernières
+    // signalées (créées après les vraies) ; les vraies manettes Xbox restent.
+    let mut virt = input::virtual_count();
+    let mut rest: Vec<system::pads::Pad> = raw;
+    while virt > 0 {
+        let Some(i) = rest.iter().rposition(|p| p.vendor == system::pads::XBOX_VENDOR && p.product == system::pads::X360_PRODUCT) else { break };
+        rest.remove(i);
+        virt -= 1;
+    }
     // Windows ne connaît pas toujours le nom d'une manette Sony (« Contrôleur de jeu HID » générique).
     for p in rest.iter_mut().filter(|p| p.vendor == system::pads::SONY_VENDOR) {
         if !p.name.to_lowercase().contains("dualsense") && !p.name.to_lowercase().contains("dualshock") {
@@ -92,7 +98,7 @@ pub fn fetch(cat: i32) -> Fetched {
             Fetched { wifi_on: system::radio::wifi_on(), nets, link: system::net::current(), wifi_err: system::wifi::last_error(), ..Default::default() }
         }
         3 => Fetched { bt_on: system::radio_ext::bluetooth_on(), bt_paired: system::bluetooth::devices(true), ..Default::default() },
-        4 => Fetched { pads: ordered_pads(system::pads::list()), ..Default::default() },
+        4 => Fetched { pads: ordered_pads(system::pads::list()), vigem: system::pads::vigem_installed(), hidhide: system::hidhide::installed(), ..Default::default() },
         7 => Fetched { drives: system::storage::drives(), ..Default::default() },
         8 => Fetched { gpus: system::drivers::gpus(), ..Default::default() },
         9 => Fetched { plans: system::power::plans(), sleep_min: system::power::timeout(true), screen_min: system::power::timeout(false), ..Default::default() },
@@ -130,6 +136,8 @@ pub enum Outcome {
     BtUnpair(String, String),
     /// « Ajouter une manette via Bluetooth » (catégorie Manettes) : bascule sur la catégorie Bluetooth.
     OpenBluetooth,
+    /// Installer les pilotes manettes manquants (ViGEmBus, HidHide).
+    PadDrivers,
     InstallClient(String),
     Admin,
     Sgdb,
@@ -364,14 +372,38 @@ impl Settings {
             4 if s.loading => vec![row("Lecture…", String::new(), false)],
             4 => {
                 if s.data.pads.len() > 1 {
-                    hint = tr("‹ › pour changer l'ordre : la première est la manette transmise aux jeux.");
+                    hint = tr("‹ › pour changer l'ordre : la première est le joueur 1 dans les jeux.");
                 }
+                let sony = s.data.pads.iter().filter(|p| p.vendor == system::pads::SONY_VENDOR).count();
+                let slots = input::virtual_slots();
                 let mut v: Vec<SettingRow> = if s.data.pads.is_empty() {
                     vec![row("Aucune manette détectée", String::new(), false)]
                 } else {
-                    s.data.pads.iter().map(|p| row(&p.name, p.battery.map_or(tr("Connectée"), |b| format!("{} · {b} %", tr("Connectée"))), s.data.pads.len() > 1)).collect()
+                    s.data.pads
+                        .iter()
+                        .map(|p| {
+                            let mut val = p.battery.map_or(tr("Connectée"), |b| format!("{} · {b} %", tr("Connectée")));
+                            // Comment les jeux la voient : une manette Sony l'est comme une manette Xbox (sa copie).
+                            if p.vendor == system::pads::SONY_VENDOR && !slots.is_empty() {
+                                val = format!("{val} · {}", tr("Xbox pour les jeux"));
+                                if let ([slot], 1) = (&slots[..], sony) {
+                                    val = format!("{val} ({} {})", tr("joueur"), slot + 1);
+                                }
+                            }
+                            row(&p.name, val, s.data.pads.len() > 1)
+                        })
+                        .collect()
                 };
                 v.push(row("Ajouter une manette via Bluetooth", String::new(), false));
+                v.push(row("Tester la vibration", String::new(), false));
+                let drivers = if !s.data.vigem || !s.data.hidhide {
+                    tr("Pilotes à installer")
+                } else if i18n::pref("pads_hide").as_deref() == Some("0") {
+                    tr("Vues en double (originale + Xbox)")
+                } else {
+                    tr("Vues comme des manettes Xbox")
+                };
+                v.push(row("Manettes PlayStation dans les jeux", drivers, s.data.vigem && s.data.hidhide));
                 v
             }
             13 => {
@@ -459,6 +491,25 @@ impl Settings {
                 set_pad_order(&ids);
             }
             (4, r, 0) if r as usize == s.data.pads.len().max(1) => out = Outcome::OpenBluetooth,
+            (4, r, 0) if r as usize == s.data.pads.len().max(1) + 1 => input::test_rumble(),
+            (4, r, d) if r as usize == s.data.pads.len().max(1) + 2 => {
+                if !s.data.vigem || !s.data.hidhide {
+                    if d == 0 {
+                        out = Outcome::PadDrivers;
+                    }
+                } else {
+                    // Masquage HidHide coupé : les jeux voient la vraie manette Sony en plus de sa copie Xbox.
+                    let hide = i18n::pref("pads_hide").as_deref() == Some("0");
+                    i18n::set_pref("pads_hide", if hide { "1" } else { "0" });
+                    if !hide {
+                        std::thread::spawn(|| {
+                            if system::hidhide::disable().is_err() {
+                                let _ = system::admin::request("hidhide-off");
+                            }
+                        });
+                    }
+                }
+            }
             (0, 5, 0) => i18n::set_sfx(!i18n::sfx()),
             (0, 6, 0) => out = Outcome::SoundPicker(false),
             (0, 7, 0) => out = Outcome::SoundPicker(true),
