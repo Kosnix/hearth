@@ -28,6 +28,7 @@ mod sounds;
 mod selfupdate;
 mod winupd;
 mod visuals;
+mod leftovers;
 mod playtime;
 mod prefs;
 mod settings;
@@ -150,7 +151,6 @@ struct Shell {
     dim: Cell<f32>,
     /// Dernier son de « limite » (bord d'une liste), pour ne pas le répéter en rafale en maintenant.
     last_bump: Cell<Option<std::time::Instant>>,
-    vol_osd_gen: Cell<u32>,
     /// Filtre de la Bibliothèque : 0 tous, 1 à installer, 2 cachés.
     lib_filter: Cell<u8>,
     anim_n: Cell<u32>,
@@ -246,6 +246,14 @@ struct Shell {
     pick_gen: Cell<u32>,
     identify_exe: RefCell<Option<PathBuf>>,
     art_pick: RefCell<Option<visuals::ArtPick>>,
+    /// État de « Maj » avant l'appui sur L2 (majuscules momentanées).
+    shift_prev: Cell<Option<bool>>,
+    /// Processus présents au lancement de chaque jeu (par tuile) : voir leftovers.
+    launch_pids: RefCell<std::collections::HashMap<usize, std::collections::HashSet<u32>>>,
+    /// Glissement des jaquettes quand l'ordre change : décalages de départ, début, minuterie.
+    slide_init: RefCell<Vec<f32>>,
+    slide_t0: Cell<Option<std::time::Instant>>,
+    slide_timer: slint::Timer,
     guess_title: RefCell<String>,
     notifs: Rc<VecModel<Notif>>,
     toast_gen: Cell<u32>,
@@ -367,7 +375,6 @@ fn main() -> Result<(), slint::PlatformError> {
         last_activity: Cell::new(std::time::Instant::now()),
         dim: Cell::new(0.0),
         last_bump: Cell::new(None),
-        vol_osd_gen: Cell::new(0),
         lib_filter: Cell::new(0),
         anim_n: Cell::new(0),
         ext_game: RefCell::new(None),
@@ -445,6 +452,11 @@ fn main() -> Result<(), slint::PlatformError> {
         pick_gen: Cell::new(0),
         identify_exe: RefCell::new(None),
         art_pick: RefCell::new(None),
+        shift_prev: Cell::new(None),
+        launch_pids: RefCell::new(Default::default()),
+        slide_init: RefCell::new(vec![]),
+        slide_t0: Cell::new(None),
+        slide_timer: slint::Timer::default(),
         guess_title: RefCell::new(String::new()),
         notifs: Rc::new(VecModel::default()),
         toast_gen: Cell::new(0),
@@ -529,6 +541,20 @@ fn main() -> Result<(), slint::PlatformError> {
     shell.profile_refresh_top();
     let s = shell.clone();
     shell.ui.on_onboard_pick(move |i| s.onboard_pick(i as usize));
+    // Indications de bouton en bas de l'écran cliquables : l'action du bouton de manette correspondant.
+    shell.ui.global::<HintBus>().on_press(|btn| {
+        let nav = match btn {
+            0 => Nav::Accept,
+            1 => Nav::Back,
+            2 => Nav::Guide,
+            3 => Nav::Menu,
+            4 => Nav::Alt,
+            6 => Nav::Erase,
+            7 => Nav::TabNext,
+            _ => return,
+        };
+        with_shell(|s| s.on_nav(nav));
+    });
     let s = shell.clone();
     shell.ui.on_nav_key(move |a| {
         s.kb_last.set(Some(std::time::Instant::now()));
@@ -851,6 +877,7 @@ impl Shell {
         let resuming = self.splash_tile.get() == Some(i) && (self.splash_start.get().is_some() || self.zoom.get() == 1);
         if !resuming {
             self.begin_splash(i, g.uri.is_some());
+            self.launch_snapshot(i);
         }
         // Jeux Steam : client lancé et connecté, superposition Steam coupée (une fois), fenêtre Steam réduite.
         let steam_uri = g.uri.is_some() && g.store == "Steam";
@@ -950,6 +977,7 @@ impl Shell {
             0 => "Mettre en veille quand même",
             1 => "Redémarrer quand même",
             3 => "Redémarrer Hearth quand même",
+            4 => "Veille prolongée quand même",
             _ => "Éteindre quand même",
         });
         self.menu_show(format!("{what}."), vec![(label, menus::Act::Power(a)), (tr("Annuler"), menus::Act::Cancel)]);
@@ -1005,6 +1033,32 @@ impl Shell {
             self.pad_show(false);
         } else {
             self.pad_hide();
+        }
+    }
+
+    /// L2/LT maintenu : majuscules le temps de l'appui sur le clavier visuel ouvert (console ou mode
+    /// souris) ; au relâchement, retour à l'état d'avant (« Maj » verrouillé reste verrouillé).
+    fn shift_hold(&self, on: bool) {
+        let osk = input::osk_open();
+        if !osk && self.ui.get_zone() != 4 {
+            return;
+        }
+        let cur = if osk { self.pad_up.get() } else { self.settings.kb_shift() };
+        let target = if on {
+            self.shift_prev.set(Some(cur));
+            true
+        } else {
+            match self.shift_prev.take() {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        if osk {
+            self.pad_up.set(target);
+            self.pad_keys();
+        } else {
+            self.settings.kb_set_shift(target);
+            self.kb_refresh();
         }
     }
 
@@ -1067,6 +1121,10 @@ impl Shell {
             }
             _ => {}
         }
+        if matches!(nav, Nav::ShiftOn | Nav::ShiftOff) {
+            self.shift_hold(nav == Nav::ShiftOn);
+            return;
+        }
         if input::osk_open() {
             self.pad.invoke_nav(nav as i32);
             return;
@@ -1087,9 +1145,7 @@ impl Shell {
         if wm::find_window(GUIDE_TITLE).is_some_and(wm::is_visible) {
             if nav == Nav::Guide {
                 self.guide_action(-1, 0);
-            } else if matches!(nav, Nav::VolDown | Nav::VolUp) {
-                // L2/R2 dans le guide : la jauge de volume, comme sur l'accueil.
-                self.guide_action(3, if nav == Nav::VolUp { 1 } else { -1 });
+            } else if matches!(nav, Nav::ShiftOn | Nav::ShiftOff) {
             } else {
                 self.guide.invoke_nav(nav as i32);
             }
@@ -1931,6 +1987,9 @@ impl Shell {
             if let Some(g) = self.games.borrow().get(tile) {
                 playtime::record(&playtime_key(g), secs);
             }
+        }
+        for (t, _) in &ended {
+            self.close_leftovers(*t);
         }
         if !ended.is_empty() {
             self.rebuild();
@@ -2943,6 +3002,7 @@ impl Shell {
             }
         }
         drop(ext);
+        self.close_leftovers(tile);
         self.rebuild();
     }
 
@@ -3078,6 +3138,7 @@ impl Shell {
             played: playtime::played_in(pt, &playtime_key(g)).into(),
             lastp: playtime::last_in(pt, &playtime_key(g)).into(),
             dl_pct: self.dl_pct_of(g),
+            slide: 0.0,
         }
     }
 
@@ -3153,13 +3214,51 @@ impl Shell {
             if sel_on_library_shortcut { a.len() } else { old_sel.min(a.len().saturating_sub(1)) }
         });
         let lsel = cur_lib.and_then(|g| b.iter().position(|t| t.gid == g)).unwrap_or((self.ui.get_lsel().max(0) as usize).min(b.len().saturating_sub(1)));
+        let old: Vec<i32> = self.tiles.iter().map(|t| t.gid).collect();
+        let slides: Vec<f32> = a.iter().enumerate().map(|(n, t)| old.iter().position(|&g| g == t.gid).map_or(0.0, |o| (o as f32 - (old_sel as f32 - 2.0).max(0.0)) - (n as f32 - (sel as f32 - 2.0).max(0.0)))).collect();
         self.tiles.set_vec(a);
+        self.slide_start(slides);
         self.library.set_vec(b);
         self.ui.set_lib_total(lib_total);
         self.desktop_refresh_games();
         self.lib_last.set((-1, 0));
         self.ui.set_sel(sel as i32);
         self.ui.set_lsel(lsel as i32);
+    }
+
+    /// L'ordre des jeux a changé : chaque jaquette part de son ancienne place et glisse vers la nouvelle
+    /// (piloté ici, `animate` ne jouant pas sur une valeur venue de Rust).
+    fn slide_start(&self, slides: Vec<f32>) {
+        if slides.iter().all(|s| s.abs() < 0.01) {
+            return; // ordre inchangé ; une animation en cours continue (la minuterie réécrit les décalages)
+        }
+        if !i18n::anim() || self.ui.get_tab() != 0 {
+            return;
+        }
+        *self.slide_init.borrow_mut() = slides;
+        self.slide_t0.set(Some(std::time::Instant::now()));
+        self.slide_tick();
+        self.slide_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), || with_shell(|s| s.slide_tick()));
+    }
+
+    fn slide_tick(&self) {
+        let Some(t0) = self.slide_t0.get() else { return };
+        let t = (t0.elapsed().as_secs_f32() / 0.45).min(1.0);
+        let f = (1.0 - t).powi(3);
+        let init = self.slide_init.borrow();
+        for (i, s) in init.iter().enumerate() {
+            if let Some(mut tile) = self.tiles.row_data(i) {
+                let v = s * f;
+                if (tile.slide - v).abs() > 0.001 {
+                    tile.slide = v;
+                    self.tiles.set_row_data(i, tile);
+                }
+            }
+        }
+        if t >= 1.0 {
+            self.slide_t0.set(None);
+            self.slide_timer.stop();
+        }
     }
 
     /// Relit les jeux installés (après une installation, une désinstallation ou un changement de liste).
@@ -3249,34 +3348,6 @@ impl Shell {
         ]
     }
 
-    /// L2/R2 (ou Page préc./suiv.) sur l'accueil : volume par pas de 5 %, pastille éphémère.
-    fn volume_step(&self, delta: i32) {
-        let Some(v) = system::audio::volume() else { return };
-        let v = (v as i32 + delta).clamp(0, 100);
-        system::audio::set_volume(v as u32);
-        // Son coupé dans Windows : monter le volume le rétablit ; sinon la jauge affiche « Muet ».
-        let mut muted = system::audio::muted();
-        if muted && delta > 0 {
-            system::audio::set_mute(false);
-            muted = false;
-        }
-        let v = if muted { 0 } else { system::audio::volume().map_or(v, |x| x as i32) };
-        self.ui.set_st_vol(v);
-        self.ui.set_vol_osd(v);
-        if i18n::sfx() {
-            system::sfx::play(system::sfx::Sfx::Move);
-        }
-        let gen = self.vol_osd_gen.get() + 1;
-        self.vol_osd_gen.set(gen);
-        slint::Timer::single_shot(Duration::from_millis(1500), move || {
-            with_shell(|s| {
-                if s.vol_osd_gen.get() == gen {
-                    s.ui.set_vol_osd(-1);
-                }
-            })
-        });
-    }
-
     /// Accueil sans action depuis 5 min (console devant, aucun jeu, aucun panneau) : l'écran s'assombrit
     /// doucement (~1,5 s) ; `nav_with_sound` le rallume au premier bouton, un mouvement de souris aussi.
     /// Appelé toutes les 200 ms (`animate`, une fois sur deux).
@@ -3310,10 +3381,6 @@ impl Shell {
         if self.dim.get() > 0.0 {
             self.dim.set(0.0);
             self.ui.set_dim(0.0);
-            return;
-        }
-        if a == Nav::VolDown as i32 || a == Nav::VolUp as i32 {
-            self.volume_step(if a == Nav::VolUp as i32 { 5 } else { -5 });
             return;
         }
         if a == Nav::Guide as i32 {
@@ -3477,6 +3544,7 @@ impl Shell {
         };
         if let Some((tile, secs)) = ended {
             *self.ext_game.borrow_mut() = None;
+            self.close_leftovers(tile);
             if let Some(g) = self.games.borrow().get(tile).cloned() {
                 playtime::record(&playtime_key(&g), secs);
             }
@@ -3583,6 +3651,19 @@ pub(crate) fn power_do(a: i32) {
             if !system::power::shutdown(a == 1) {
                 drop(Command::new("shutdown").args([if a == 1 { "/r" } else { "/s" }, "/f", "/t", "0"]).spawn());
             }
+        }
+        // Veille prolongée : activée d'abord par l'assistant administrateur si Windows l'a désactivée.
+        4 => {
+            std::thread::spawn(|| {
+                if !system::power::hibernate_available() {
+                    let _ = system::admin::request("hibernate-on");
+                }
+                if system::power::hibernate_available() {
+                    system::power::hibernate();
+                } else {
+                    let _ = slint::invoke_from_event_loop(|| with_shell(|s| s.push_notif(&tr("Veille prolongée"), &tr("Non disponible sur ce PC"))));
+                }
+            });
         }
         // Le superviseur relance la console (même code que le changement de profil).
         3 => {

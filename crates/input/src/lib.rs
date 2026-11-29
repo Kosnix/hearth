@@ -38,9 +38,9 @@ pub enum Nav {
     /// L1/LB, R1/RB : changement rapide de section (Jeux/Bibliothèque/Boutique) sans passer par la barre du haut.
     TabPrev,
     TabNext,
-    /// L2/LT, R2/RT : volume moins / plus (géré par le shell, pas par l'UI).
-    VolDown,
-    VolUp,
+    /// L2/LT enfoncé / relâché : majuscules momentanées sur les claviers visuels (géré par le shell, pas par l'UI).
+    ShiftOn,
+    ShiftOff,
     /// Triangle / Y : action secondaire de l'écran (ex. effacer la recherche de la Bibliothèque).
     Alt,
     /// Carré / X : effacer (clavier virtuel).
@@ -67,7 +67,7 @@ const L2: u16 = 0x0040;
 const R2: u16 = 0x0080;
 const DIRS: u16 = UP | DOWN | LEFT | RIGHT;
 
-const MAP: [(u16, Nav); 14] = [
+const MAP: [(u16, Nav); 13] = [
     (UP, Nav::Up),
     (DOWN, Nav::Down),
     (LEFT, Nav::Left),
@@ -78,8 +78,7 @@ const MAP: [(u16, Nav); 14] = [
     (START, Nav::Menu),
     (L1, Nav::TabPrev),
     (R1, Nav::TabNext),
-    (L2, Nav::VolDown),
-    (R2, Nav::VolUp),
+    (L2, Nav::ShiftOn),
     (Y, Nav::Alt),
     (X, Nav::Erase),
 ];
@@ -129,8 +128,7 @@ pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
         let mut prev = 0u16;
         let mut next_repeat = Instant::now();
         let mut hold_start = Instant::now();
-        let mut next_vol = Instant::now();
-        let mut next_erase = Instant::now();
+            let mut next_erase = Instant::now();
         loop {
             while let Some(nav) = poll_hotkey() {
                 on_nav(nav);
@@ -183,14 +181,8 @@ pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
                 on_nav(Nav::Erase);
                 next_erase = now + REPEAT_RATE;
             }
-            // L2/R2 maintenus : le volume continue de varier (un pas toutes les 150 ms).
-            if pressed & (L2 | R2) != 0 {
-                next_vol = now + Duration::from_millis(350);
-            } else if cur & (L2 | R2) != 0 && now >= next_vol {
-                REPEATING.store(true, Ordering::Relaxed);
-                on_nav(if cur & R2 != 0 { Nav::VolUp } else { Nav::VolDown });
-                REPEATING.store(false, Ordering::Relaxed);
-                next_vol = now + Duration::from_millis(150);
+            if prev & !cur & L2 != 0 {
+                on_nav(Nav::ShiftOff);
             }
             prev = cur;
             thread::sleep(POLL);

@@ -239,7 +239,7 @@ pub fn download_with_progress(url: &str, on_progress: impl FnMut(u64, Option<u64
     http::get_with_progress(url, &[], on_progress)
 }
 
-pub use steam::{client_start as steam_client_start, client_user as steam_client_user};
+pub use steam::{client_shutdown as steam_client_shutdown, client_start as steam_client_start, client_user as steam_client_user};
 pub use steam::disable_overlay as steam_disable_overlay;
 
 /// Visuels d'un jeu sans visuel connu (ajouté à la main…) : recherche par titre sur Steam.

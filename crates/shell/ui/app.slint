@@ -21,6 +21,8 @@ export struct Tile {
     /// En téléchargement (SteamCMD) : 0..100, -1 sinon. Montré dans Jeux (pas Bibliothèque) avec un
     /// anneau de progression façon iOS, le temps du téléchargement.
     dl-pct: int,
+    /// Décalage en places (ancienne position - nouvelle) quand l'ordre des jeux change, ramené à 0 par le shell.
+    slide: float,
 }
 
 export struct ProfileRow {
@@ -250,11 +252,20 @@ component PadGlyph inherits Rectangle {
     }
 }
 
+// Clic (souris, écran tactile) sur une indication de bouton : même action que le bouton de la manette.
+export global HintBus {
+    callback press(int);
+}
+
 component Hint inherits Rectangle {
     in property <int> btn;
     in property <string> label;
     width: glyph.width + 16px + lbl.preferred-width;
     height: 48px;
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { HintBus.press(root.btn); }
+    }
     glyph := PadGlyph {
         x: 0px;
         btn: root.btn;
@@ -601,9 +612,7 @@ component NavKeys inherits FocusScope {
         }
         if (e.text == Key.Return || e.text == " ") { root.nav(4); return accept; }
         if (e.text == Key.Backspace) { root.nav(5); return accept; }
-        // Équivalents clavier de L2/R2 (volume) et de Triangle/Y (action secondaire).
-        if (e.text == Key.PageDown) { root.nav(12); return accept; }
-        if (e.text == Key.PageUp) { root.nav(13); return accept; }
+        // Équivalent clavier de Triangle/Y (action secondaire).
         if (e.text == Key.Delete) { root.nav(14); return accept; }
         // Équivalents de L1/R1 : Maj+Tab / Tab.
         if (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) { root.nav(10); return accept; }
@@ -791,7 +800,7 @@ export component App inherits Window {
     callback nav-key(int); // touche du clavier physique (le shell joue les sons puis appelle nav)
     callback game-menu(int);
     callback add-menu();
-    callback power(int); // 0 veille, 1 redémarrer, 2 éteindre, 3 redémarrer Hearth
+    callback power(int); // 0 veille, 1 redémarrer, 2 éteindre, 3 redémarrer Hearth, 4 veille prolongée
     callback desktop();
     callback search-open();
     callback lib-search-open();
@@ -949,13 +958,15 @@ export component App inherits Window {
                 else if (a == 5) { sfocus = 0; }
             }
         } else if (zone == 2) {
-            if (a == 0) { pw = step(pw, 6, -1); }
-            else if (a == 1) { pw = step(pw, 6, 1); }
-            else if (a == 5 || (a == 4 && pw == 5)) { zone = 1; }
+            if (a == 0) { pw = step(pw, 7, -1); }
+            else if (a == 1) { pw = step(pw, 7, 1); }
+            else if (a == 5 || (a == 4 && pw == 6)) { zone = 1; }
             // Relance la console seule (sans redémarrer le PC).
-            else if (a == 4 && pw == 4) { power(3); }
-            else if (a == 4 && pw == 3) { desktop(); }
-            else if (a == 4) { power(pw); }
+            else if (a == 4 && pw == 5) { power(3); }
+            else if (a == 4 && pw == 4) { desktop(); }
+            else if (a == 4 && pw == 1) { power(4); }
+            else if (a == 4 && pw >= 2) { power(pw - 1); }
+            else if (a == 4) { power(0); }
         } else if (zone == 1) {
             // top : 0 Jeux, 1 Boutique (la Bibliothèque n'est plus dans le bandeau), puis les icônes
             // (ajouter, téléchargements, notifications, réglages, veille) et enfin le profil.
@@ -1194,13 +1205,13 @@ export component App inherits Window {
             property <int> d: i - sel;
             // Les jeux précédents restent visibles : la liste ne défile que lorsque la sélection dépasse la 3e place.
             property <int> k: i - max(0, sel - 2);
-            x: 160px + k * 283px + (d > 0 ? 28px : 0px);
+            x: 160px + (k + t.slide) * 283px + (d > 0 ? 28px : 0px);
             opacity: k < 0 ? (k == -1 ? 0.35 : 0) : 1;
             y: d == 0 ? 18px : 58px;
             width: d == 0 ? 270px : 240px;
             height: d == 0 ? 426px : 382px;
             animate x, y, width, height, opacity { duration: 190ms; easing: ease-out; }
-            if k >= -1 && k <= 9: GameTile {
+            if (k + t.slide >= -1 && k + t.slide <= 9) || (k >= -1 && k <= 9): GameTile {
                 width: parent.width;
                 height: parent.height;
                 tile: t;
@@ -2518,10 +2529,10 @@ export component App inherits Window {
         }
         Rectangle {
             width: 460px;
-            height: 6 * 76px + 32px;
+            height: 7 * 76px + 32px;
             border-radius: Theme.r-lg;
             background: Theme.panel;
-            for item[i] in [@tr("Mettre en veille"), @tr("Redémarrer"), @tr("Éteindre"), @tr("Bureau Windows"), @tr("Redémarrer Hearth"), @tr("Annuler")]: Rectangle {
+            for item[i] in [@tr("Mettre en veille"), @tr("Veille prolongée"), @tr("Redémarrer"), @tr("Éteindre"), @tr("Bureau Windows"), @tr("Redémarrer Hearth"), @tr("Annuler")]: Rectangle {
                 x: 16px;
                 y: 16px + i * 76px;
                 width: parent.width - 32px;
@@ -2534,7 +2545,7 @@ export component App inherits Window {
                     font-size: Theme.t-callout;
                     color: i == pw ? Theme.on-accent : Theme.text;
                 }
-                if i < 5 && i != pw && i + 1 != pw: Rectangle {
+                if i < 6 && i != pw && i + 1 != pw: Rectangle {
                     x: 24px;
                     y: parent.height;
                     width: parent.width - 48px;

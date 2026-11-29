@@ -698,6 +698,14 @@ impl Settings {
         self.state.borrow().kb_ssid.clone()
     }
 
+    pub fn kb_shift(&self) -> bool {
+        self.state.borrow().kb_shift
+    }
+
+    pub fn kb_set_shift(&self, on: bool) {
+        self.state.borrow_mut().kb_shift = on;
+    }
+
     pub fn kb_acc(&self) -> bool {
         self.state.borrow().kb_acc
     }

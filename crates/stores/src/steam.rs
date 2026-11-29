@@ -224,6 +224,18 @@ pub fn client_start(silent: bool) -> bool {
     c.spawn().is_ok()
 }
 
+/// Ferme proprement le client Steam (bloquant, 20 s au plus).
+pub fn client_shutdown() {
+    let Some(r) = root() else { return };
+    let _ = std::process::Command::new(r.join("steam.exe")).arg("-shutdown").creation_flags(0x0800_0000).status();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if !steam_running() {
+            break;
+        }
+    }
+}
+
 fn steam_running() -> bool {
     std::process::Command::new("tasklist")
         .args(["/fi", "imagename eq steam.exe", "/nh"])
