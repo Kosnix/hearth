@@ -18,6 +18,8 @@ pub enum Act {
     Launch(String),
     /// Installer un jeu possédé (sans nouvelle question : c'est déjà la confirmation).
     Install(String),
+    /// Jeu Steam, disque choisi (`None` : celui de Hearth), place suffisante.
+    InstallOn(String, Option<String>, bool),
     Rename(String),
     Args(String),
     SteamOptions(String),
@@ -152,6 +154,10 @@ impl Shell {
                 if let Some(g) = game {
                     self.install_owned(&g);
                 }
+            }
+            Act::InstallOn(id, drive, fits) => {
+                self.ui.set_zone(back);
+                self.steam_install_on(&id, drive, fits);
             }
             Act::Args(id) => {
                 let Some(cur) = self.games.borrow().iter().find(|g| g.id == id).map(|g| g.user_args.clone()) else { return };

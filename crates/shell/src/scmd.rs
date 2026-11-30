@@ -53,7 +53,7 @@ impl Shell {
 
     /// Le jeu a-t-il été installé par SteamCMD ?
     pub fn is_scmd_game(&self, exe: &str) -> bool {
-        !exe.is_empty() && std::path::Path::new(exe).starts_with(steamcmd::dir())
+        !exe.is_empty() && steamcmd::owns_path(std::path::Path::new(exe))
     }
 
     fn scmd_keyboard(&self, stage: u8, title: &str) {
@@ -153,6 +153,66 @@ impl Shell {
 
     /// Met un jeu Steam dans la file de téléchargement (connexion demandée au besoin).
     pub fn steam_install(&self, game_id: &str) {
+        let Some(appid) = appid_of(game_id).map(String::from) else { return };
+        let Some(user) = self.scmd_user() else {
+            self.scmd_begin(Some(game_id.to_string()));
+            return;
+        };
+        // Mise à jour, ou déjà dans la file : il reste où il est.
+        if steamcmd::is_installed(&appid) || self.dl.borrow().iter().any(|d| d.appid == appid && matches!(d.state, DlState::Queued | DlState::Active)) {
+            self.steam_queue(game_id, true);
+            return;
+        }
+        // Nouvelle installation : taille du jeu (SteamCMD, quelques secondes), puis choix du disque.
+        self.push_notif(&self.name_of(&appid), &tr("Calcul de la place nécessaire…"));
+        let id = game_id.to_string();
+        std::thread::spawn(move || {
+            let size = steamcmd::app_size(&user, &appid);
+            let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.steam_pick_disk(&id, size)));
+        });
+    }
+
+    /// Disques où installer : choix proposé s'il y en a plusieurs ; refus si la place manque.
+    fn steam_pick_disk(&self, game_id: &str, size: Option<u64>) {
+        let Some(appid) = appid_of(game_id).map(String::from) else { return };
+        let name = self.name_of(&appid);
+        let home = steamcmd::dir().to_string_lossy().chars().take(3).collect::<String>().to_uppercase();
+        let disks: Vec<system::storage::Drive> = system::storage::drives().into_iter().filter(|d| !d.removable).collect();
+        let fits = |d: &system::storage::Drive| size.is_none_or(|n| d.free > n + n / 20 + 1_000_000_000);
+        let go = |b: u64| format!("{:.1} Go", b as f64 / 1e9).replace('.', ",");
+        let need = size.map(|n| format!(" ({} {})", tr("environ"), go(n))).unwrap_or_default();
+        if disks.len() <= 1 {
+            if let Some(d) = disks.first().filter(|d| !fits(d)) {
+                self.push_notif(&name, &format!("{}{need} : {} {}", tr("Espace disque insuffisant"), go(d.free), tr("libres")));
+                return;
+            }
+            steamcmd::set_location(&appid, None);
+            self.steam_queue(game_id, true);
+            return;
+        }
+        let mut items: Vec<(String, crate::menus::Act)> = disks
+            .iter()
+            .map(|d| {
+                let mut label = format!("{} — {} {}", d.name.trim_end_matches('\\'), go(d.free), tr("libres"));
+                if !fits(d) {
+                    label = format!("{label} ({})", tr("place insuffisante"));
+                }
+                let target = (!d.name.eq_ignore_ascii_case(&home)).then(|| d.name.clone());
+                (label, crate::menus::Act::InstallOn(game_id.to_string(), target, fits(d)))
+            })
+            .collect();
+        items.push((tr("Annuler"), crate::menus::Act::Cancel));
+        self.menu_show(format!("{} {name}{need} {}", tr("Installer"), tr("sur :")), items);
+    }
+
+    /// Disque choisi (`None` : celui de Hearth).
+    pub fn steam_install_on(&self, game_id: &str, drive: Option<String>, fits: bool) {
+        let Some(appid) = appid_of(game_id).map(String::from) else { return };
+        if !fits {
+            self.push_notif(&self.name_of(&appid), &tr("Espace disque insuffisant : choisissez un autre disque ou libérez de la place"));
+            return;
+        }
+        steamcmd::set_location(&appid, drive.map(|d| steamcmd::location_on(&d, &appid)));
         self.steam_queue(game_id, true);
     }
 

@@ -80,6 +80,10 @@ impl Store for Steam {
     fn installed(&self) -> Vec<Game> {
         let mut libs: Vec<(PathBuf, bool)> = root().map(|r| libraries(&r)).unwrap_or_default().into_iter().map(|p| (p, false)).collect();
         libs.push((crate::steamcmd::dir(), true));
+        // Jeux installés par SteamCMD sur un autre disque : un dossier (et un manifeste) par jeu.
+        for (_, d) in crate::steamcmd::locations() {
+            libs.push((d, true));
+        }
         let mut games: Vec<Game> = vec![];
         for (lib, cmd) in libs {
             let Ok(dir) = std::fs::read_dir(lib.join("steamapps")) else { continue };
@@ -99,7 +103,9 @@ impl Store for Steam {
                 }
                 let launch = if cmd {
                     // Installé par SteamCMD : le client ne le connaît pas, on lance l'exécutable directement.
-                    let Some(exe) = get("installdir").and_then(|d| crate::steamcmd::main_exe(&lib.join("steamapps").join("common").join(d))) else { continue };
+                    let own_dir = lib != crate::steamcmd::dir();
+                    let game_dir = if own_dir { Some(lib.clone()) } else { get("installdir").map(|d| lib.join("steamapps").join("common").join(d)) };
+                    let Some(exe) = game_dir.and_then(|d| crate::steamcmd::main_exe(&d)) else { continue };
                     Launch::Exe { path: exe.to_string_lossy().into_owned(), args: vec![] }
                 } else {
                     Launch::Uri(format!("steam://rungameid/{id}"))

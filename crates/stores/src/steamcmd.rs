@@ -255,7 +255,13 @@ pub fn install(user: &str, appid: &str, pid: &AtomicU32, progress: impl Fn(f64, 
     let _lock = Lock::acquire();
     ensure()?;
     let offset = console_len();
-    let (mut child, out) = spawn_piped(&["+@NoPromptForPassword", "1", "+login", user, "+app_update", appid, "validate", "+quit"])?;
+    let target = location(appid).map(|p| p.to_string_lossy().into_owned());
+    let mut args: Vec<&str> = vec!["+@NoPromptForPassword", "1"];
+    if let Some(t) = &target {
+        args.extend(["+force_install_dir", t.as_str()]);
+    }
+    args.extend(["+login", user, "+app_update", appid, "validate", "+quit"]);
+    let (mut child, out) = spawn_piped(&args)?;
     pid.store(child.id(), Ordering::SeqCst);
     let mut last = -1.0f64;
     loop {
@@ -286,8 +292,7 @@ pub fn install(user: &str, appid: &str, pid: &AtomicU32, progress: impl Fn(f64, 
     }
     pid.store(0, Ordering::SeqCst);
     let text = format!("{}\n{}", out.lock().map(|s| s.clone()).unwrap_or_default(), console_since(offset));
-    let installed = manifest(appid).and_then(|m| field(&m, "StateFlags")).and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f & 4 != 0);
-    if installed || text.to_lowercase().contains("fully installed") {
+    if is_installed(appid) || text.to_lowercase().contains("fully installed") {
         Ok(())
     } else {
         Err(failure(&text.to_lowercase()))
@@ -333,8 +338,84 @@ pub fn latest_builds(user: &str, ids: &[String]) -> HashMap<String, String> {
     map
 }
 
+/// Jeux installés sur un autre disque : dossier propre à chaque jeu (`X:\Hearth\steamapps\common\<appid>`,
+/// passé à SteamCMD par `+force_install_dir`), qui contient aussi son manifeste (`steamapps\appmanifest_…`).
+fn locations_file() -> PathBuf {
+    dir().join("locations.txt")
+}
+
+pub fn locations() -> Vec<(String, PathBuf)> {
+    std::fs::read_to_string(locations_file())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(a, p)| (a.to_string(), PathBuf::from(p))))
+        .collect()
+}
+
+fn location(appid: &str) -> Option<PathBuf> {
+    locations().into_iter().find(|(a, _)| a == appid).map(|(_, p)| p)
+}
+
+/// Dossier d'un jeu installé ailleurs que dans le dossier de SteamCMD, sur le disque `drive` (« D:\ »).
+pub fn location_on(drive: &str, appid: &str) -> PathBuf {
+    PathBuf::from(drive).join("Hearth").join("steamapps").join("common").join(appid)
+}
+
+/// Où installer ce jeu : `None` = dossier de SteamCMD. Un emplacement précédent inachevé est effacé.
+pub fn set_location(appid: &str, path: Option<PathBuf>) {
+    let mut v: Vec<(String, PathBuf)> = locations();
+    if let Some(old) = v.iter().find(|(a, _)| a == appid).map(|(_, p)| p.clone()) {
+        if Some(&old) != path.as_ref() && !is_installed(appid) && old.ends_with(appid) {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+    }
+    v.retain(|(a, _)| a != appid);
+    if let Some(p) = path {
+        let _ = std::fs::create_dir_all(&p);
+        v.push((appid.to_string(), p));
+    }
+    let text: String = v.iter().map(|(a, p)| format!("{a}\t{}\n", p.display())).collect();
+    let _ = std::fs::write(locations_file(), text);
+}
+
+/// Ce chemin (exécutable de jeu) a-t-il été installé par SteamCMD, ici ou sur un autre disque ?
+pub fn owns_path(p: &Path) -> bool {
+    p.starts_with(dir()) || locations().iter().any(|(_, d)| p.starts_with(d))
+}
+
+fn manifest_path(appid: &str) -> PathBuf {
+    location(appid).unwrap_or_else(dir).join("steamapps").join(format!("appmanifest_{appid}.acf"))
+}
+
 fn manifest(appid: &str) -> Option<String> {
-    std::fs::read_to_string(dir().join("steamapps").join(format!("appmanifest_{appid}.acf"))).ok()
+    std::fs::read_to_string(manifest_path(appid)).ok()
+}
+
+/// Jeu entièrement installé par SteamCMD (et pas un téléchargement interrompu) ?
+pub fn is_installed(appid: &str) -> bool {
+    manifest(appid).and_then(|m| field(&m, "StateFlags")).and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f & 4 != 0)
+}
+
+/// Taille installée estimée (octets) : dépôts Windows de base (sans DLC ni autre langue que l'anglais).
+pub fn app_size(user: &str, appid: &str) -> Option<u64> {
+    let _lock = Lock::acquire();
+    ensure().ok()?;
+    let out = run(&["+@NoPromptForPassword", "1", "+login", user, "+app_info_update", "1", "+app_info_print", appid, "+quit"]).ok()?;
+    let block = out.split("AppID : ").nth(1)?;
+    let tree = vdf(&block[block.find('{')?..]);
+    let mut total = 0u64;
+    for (_, d) in get(&tree, "depots")? {
+        let Vdf::Obj(d) = d else { continue };
+        let cfg = get(d, "config");
+        let os = cfg.and_then(|c| get_str(c, "oslist")).unwrap_or("windows").to_lowercase();
+        let lang = cfg.and_then(|c| get_str(c, "language")).unwrap_or("").to_lowercase();
+        if !os.contains("windows") || !(lang.is_empty() || lang == "english") || get_str(d, "dlcappid").is_some() {
+            continue;
+        }
+        let size = get(d, "manifests").and_then(|m| get(m, "public")).and_then(|p| get_str(p, "size")).and_then(|s| s.parse::<u64>().ok());
+        total += size.unwrap_or(0);
+    }
+    (total > 0).then_some(total)
 }
 
 fn field(text: &str, key: &str) -> Option<String> {
@@ -351,17 +432,30 @@ pub fn local_build(appid: &str) -> Option<String> {
 
 /// Identifiants des jeux installés par SteamCMD.
 pub fn installed_ids() -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(dir().join("steamapps")) else { return vec![] };
-    rd.flatten()
+    let mut ids: Vec<String> = std::fs::read_dir(dir().join("steamapps"))
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
             n.strip_prefix("appmanifest_")?.strip_suffix(".acf").map(String::from).filter(|id| id != "228980")
         })
-        .collect()
+        .collect();
+    for (a, _) in locations() {
+        if !ids.contains(&a) && manifest(&a).is_some() {
+            ids.push(a);
+        }
+    }
+    ids
 }
 
 /// Supprime un jeu installé par SteamCMD.
 pub fn uninstall(appid: &str) -> bool {
+    if let Some(d) = location(appid) {
+        let _ = std::fs::remove_dir_all(&d);
+        set_location(appid, None);
+        return true;
+    }
     let Some(m) = manifest(appid) else { return false };
     if let Some(d) = field(&m, "installdir").filter(|d| !d.is_empty() && !d.contains(['\\', '/', ':'])) {
         let _ = std::fs::remove_dir_all(dir().join("steamapps").join("common").join(d));
