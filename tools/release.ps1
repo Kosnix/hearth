@@ -1,8 +1,10 @@
-# Publie une version sur GitHub : incrémente `VERSION` (4 chiffres, ex. 0.1.0.3 -> 0.1.0.4), génère Hearth-Setup.exe
+﻿# Publie une version sur GitHub : incrémente `VERSION` (4 chiffres, ex. 0.1.0.3 -> 0.1.0.4), génère Hearth-Setup.exe
 # puis crée la release `v<version>` avec l'installateur en pièce jointe. Les consoles installées comparent ce
 # numéro (`HEARTH_VERSION`, embarqué depuis `VERSION` par build.rs) et proposent la mise à jour.
 # Nécessite la CLI GitHub (`winget install GitHub.cli`, puis `gh auth login`).
-param([string]$Notes = '')
+# -Test : préversion, reçue seulement par les consoles réglées sur le canal « test » (Réglages > Mises à jour) ;
+# la passer ensuite à tout le monde avec tools\promote.ps1 <version>.
+param([string]$Notes = '', [switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location "$PSScriptRoot\.."
 # Via cmd : sous Windows PowerShell 5.1, un simple avertissement de git/cargo sur stderr déclencherait
@@ -22,7 +24,7 @@ Invoke-Native 'git push'
 if (-not $Notes) { $Notes = "Hearth $version" }
 $notesFile = New-TemporaryFile
 [IO.File]::WriteAllText($notesFile, $Notes)
-Invoke-Native "gh release create v$version dist\Hearth-Setup.exe --repo Kosnix/hearth --target $(git rev-parse HEAD) --title `"Hearth $version`" --notes-file `"$notesFile`""
+Invoke-Native "gh release create v$version dist\Hearth-Setup.exe --repo Kosnix/hearth --target $(git rev-parse HEAD) --title `"Hearth $version`" --notes-file `"$notesFile`"$(if ($Test) { ' --prerelease' })"
 Remove-Item $notesFile
 
 # Archive de chaque release sur le NAS (en plus de la copie « dernière version » faite par make-installer.ps1),

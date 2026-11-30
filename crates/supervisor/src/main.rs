@@ -260,6 +260,26 @@ fn elevated() {
         (Some("hidhide-on"), Some(shell)) if shell.to_lowercase().ends_with("hearth-shell.exe") && std::path::Path::new(shell).is_file() => hidhide_on(shell),
         (Some("hidhide-off"), _) => hidhide(&["--cloak-off"]).map(|_| ()),
         (Some("wu-install"), _) => windows_update(&dir),
+        // Windows Update ne redémarre plus tout seul pendant une session ouverte (une partie en cours) ;
+        // heures actives sur la plage maximale (8 h → 2 h) en plus.
+        (Some("noautoreboot"), _) => reg_set(&[
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoRebootWithLoggedOnUsers", "1"),
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "SetActiveHours", "1"),
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ActiveHoursStart", "8"),
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ActiveHoursEnd", "2"),
+        ]),
+        // Localisation autorisée sur la machine (Windows l'exige pour lister les réseaux Wi-Fi) ; le
+        // consentement de l'utilisateur, lui, est posé par la console (sa propre ruche).
+        (Some("location-on"), _) => {
+            let ok = Command::new("reg")
+                .args(["add", r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location", "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"])
+                .creation_flags(NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            let _ = Command::new("sc").args(["config", "lfsvc", "start=", "demand"]).creation_flags(NO_WINDOW).status();
+            let _ = Command::new("sc").args(["start", "lfsvc"]).creation_flags(NO_WINDOW).status();
+            if ok { Ok(()) } else { Err("localisation refusée par Windows".into()) }
+        }
         (Some("hibernate-on"), _) => {
             let ok = Command::new("powercfg").args(["/hibernate", "on"]).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
             if ok { Ok(()) } else { Err("veille prolongée refusée par Windows".into()) }
@@ -273,6 +293,17 @@ fn elevated() {
     let _ = fs::write(dir.join("result.txt"), text);
 }
 
+/// Valeurs DWORD du registre (clé, nom, valeur), en une liste fermée d'appels à `reg`.
+fn reg_set(values: &[(&str, &str, &str)]) -> Result<(), String> {
+    for (key, name, v) in values {
+        let ok = Command::new("reg").args(["add", key, "/v", name, "/t", "REG_DWORD", "/d", v, "/f"]).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("registre refusé ({name})"));
+        }
+    }
+    Ok(())
+}
+
 /// Télécharge et installe une à une les mises à jour logicielles de Windows Update (API COM de
 /// Windows, sans fenêtre) ; progression « k/n|titre » dans `progress.txt` pour l'écran Téléchargements.
 /// Le redémarrage éventuel est laissé à l'utilisateur.
@@ -280,9 +311,10 @@ fn windows_update(dir: &std::path::Path) -> Result<(), String> {
     let progress = dir.join("progress.txt");
     let ps = format!(
         "$ErrorActionPreference='Stop'; $p='{}'; \
-         try {{ $s=New-Object -ComObject Microsoft.Update.Session; $s.ClientApplicationID='Hearth'; $r=$s.CreateUpdateSearcher().Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\") }} catch {{ exit -1 }}; \
-         $n=$r.Updates.Count; $k=0; $fail=0; \
-         foreach($u in $r.Updates){{ $k++; Set-Content -Path $p -Value \"$k/$n|$($u.Title)\" -Encoding UTF8; \
+         try {{ $s=New-Object -ComObject Microsoft.Update.Session; $s.ClientApplicationID='Hearth'; $r=$s.CreateUpdateSearcher().Search(\"IsInstalled=0 and IsHidden=0\") }} catch {{ exit -1 }}; \
+         $list=@($r.Updates | Where-Object {{ -not ($_.Type -eq 2 -and \"$($_.DriverClass)\" -match 'Display') }}); \
+         $n=$list.Count; $k=0; $fail=0; \
+         foreach($u in $list){{ $k++; Set-Content -Path $p -Value \"$k/$n|$($u.Title)\" -Encoding UTF8; \
            try {{ if(-not $u.EulaAccepted){{$u.AcceptEula()}}; \
              $c=New-Object -ComObject Microsoft.Update.UpdateColl; [void]$c.Add($u); \
              $d=$s.CreateUpdateDownloader(); $d.Updates=$c; [void]$d.Download(); \

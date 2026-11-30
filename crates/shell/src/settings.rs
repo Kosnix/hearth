@@ -134,6 +134,8 @@ pub enum Outcome {
     Import,
     /// Journaux de Hearth copiés sur une clé USB.
     ExportLogs,
+    /// Localisation autorisée (Windows l'exige pour lister les réseaux Wi-Fi).
+    Location,
     /// Superposition et Steam Cloud rétablis dans la configuration Steam.
     SteamRestore,
     SoundPicker(bool),
@@ -363,6 +365,10 @@ impl Settings {
                     };
                     row(&n.ssid, format!("{tag}{bars}"), false)
                 }));
+                // Aucun réseau listé parce que la localisation est coupée : l'autoriser d'ici.
+                if s.data.nets.is_empty() && !s.data.wifi_err.is_empty() {
+                    v.push(row("Autoriser la localisation", tr("nécessaire pour lister les réseaux"), false));
+                }
                 v
             }
             3 if s.loading => vec![row("Lecture…", String::new(), false)],
@@ -593,6 +599,8 @@ impl Settings {
                     if !n.connected {
                         out = if n.secured { Outcome::Password(n.ssid.clone()) } else { Outcome::Connect(n.ssid.clone()) };
                     }
+                } else if s.data.nets.is_empty() && !s.data.wifi_err.is_empty() {
+                    out = Outcome::Location;
                 }
             }
             (3, 0, 0) if !s.loading => {
@@ -849,7 +857,7 @@ fn account_rows(accounts: &[(String, bool, Option<String>)]) -> Vec<(String, Str
         }
         if name == "@admin" {
             // Activée mais d'une version antérieure (invite de mise à jour non validée) : à refaire.
-            let current = *detected && stores::base_dir().join("helper-v5.done").exists();
+            let current = *detected && stores::base_dir().join("helper-v6.done").exists();
             let value = if current {
                 tr("Activée")
             } else if *detected {

@@ -416,9 +416,31 @@ pub mod updates {
         titles(query).map(|t| t.len() as i32)
     }
 
-    /// Titres des mises à jour logicielles en attente (affichées dans Téléchargements).
+    /// Titres des mises à jour en attente, logiciels et pilotes (affichées dans Téléchargements). Les
+    /// pilotes de carte graphique sont écartés : Windows Update en propose souvent de plus anciens que
+    /// ceux du constructeur (même filtre que l'installation par l'assistant administrateur).
     pub fn list() -> Result<Vec<String>, String> {
-        titles("IsInstalled=0 and Type='Software' and IsHidden=0")
+        use windows::core::Interface;
+        use windows::Win32::System::UpdateAgent::{IWindowsDriverUpdate, utDriver};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let s: IUpdateSession = CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+            let u = s
+                .CreateUpdateSearcher()
+                .and_then(|u| u.Search(&BSTR::from("IsInstalled=0 and IsHidden=0")))
+                .and_then(|r| r.Updates())
+                .map_err(|e| e.to_string())?;
+            let n = u.Count().map_err(|e| e.to_string())?;
+            Ok((0..n)
+                .filter_map(|i| u.get_Item(i).ok())
+                .filter(|x| {
+                    let display = x.Type().is_ok_and(|t| t == utDriver)
+                        && x.cast::<IWindowsDriverUpdate>().ok().and_then(|d| d.DriverClass().ok()).is_some_and(|c| c.to_string().to_lowercase().contains("display"));
+                    !display
+                })
+                .filter_map(|x| x.Title().ok().map(|t| t.to_string()))
+                .collect())
+        }
     }
 
     fn titles(query: &str) -> Result<Vec<String>, String> {

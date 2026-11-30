@@ -733,11 +733,11 @@ fn main() -> Result<(), slint::PlatformError> {
     SHELL.with(|s| *s.borrow_mut() = Some(shell.clone()));
     // Pilote de manette Xbox virtuelle (ViGEmBus) : installé automatiquement s'il manque (un seul essai).
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
-    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée.
-    let marker = stores::base_dir().join("helper-v5.done");
+    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée. Version 6 : pilotes, pas de redémarrage automatique en session, localisation (Wi-Fi).
+    let marker = stores::base_dir().join("helper-v6.done");
     // Invite refusée ou restée sans réponse (personne devant l'écran) : nouvel essai au plus une fois par jour,
     // avec une notification qui dit quoi faire (le marqueur n'est posé qu'après réussite).
-    let tried = stores::base_dir().join("helper-v5.tried");
+    let tried = stores::base_dir().join("helper-v6.tried");
     let recent = std::fs::metadata(&tried).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(24 * 3600));
     if !marker.exists() && !recent && oobe::is_done() {
         let _ = std::fs::write(&tried, "1");
@@ -760,6 +760,17 @@ fn main() -> Result<(), slint::PlatformError> {
             // Bibliothèques Visual C++ à jour : les jeux n'ont plus à lancer leur propre installateur (fenêtre + UAC).
             for id in ["Microsoft.VCRedist.2015+.x64", "Microsoft.VCRedist.2015+.x86"] {
                 let _ = system::install::winget(id);
+            }
+        });
+    }
+    // Une fois par PC, assistant à jour : Windows ne redémarre plus tout seul pendant une partie.
+    let noreboot = stores::base_dir().join("noautoreboot.done");
+    if !noreboot.exists() && oobe::is_done() {
+        std::thread::spawn(move || {
+            // Laisse le temps à une mise à jour de l'assistant lancée ci-dessus de se terminer.
+            std::thread::sleep(Duration::from_secs(90));
+            if stores::base_dir().join("helper-v6.done").exists() && system::admin::try_request("noautoreboot").is_ok() {
+                let _ = std::fs::write(&noreboot, "1");
             }
         });
     }
@@ -1280,6 +1291,7 @@ impl Shell {
         self.ui.set_shint(hint.into());
         if cat == 6 {
             self.settings.rows.push(self.hearth_update_row());
+            self.settings.rows.push(self.channel_row());
         }
         if settings::needs_fetch(cat) {
             self.spawn_fetch(cat);
@@ -1297,6 +1309,13 @@ impl Shell {
             },
         };
         SettingRow { label: tr("Hearth").into(), value: value.into(), adjustable: false }
+    }
+
+    /// Canal des mises à jour de Hearth : stable (versions publiées pour tous) ou test (aussi les
+    /// préversions, publiées d'abord pour essai).
+    fn channel_row(&self) -> SettingRow {
+        let test = i18n::pref("update_channel").as_deref() == Some("test");
+        SettingRow { label: tr("Canal des mises à jour de Hearth").into(), value: tr(if test { "Test (préversions)" } else { "Stable" }).into(), adjustable: true }
     }
 
     /// Lecture WinRT hors du thread UI, résultat renvoyé au thread UI.
@@ -1318,6 +1337,15 @@ impl Shell {
     fn setting(&self, cat: i32, row: i32, delta: i32) {
         // Ligne « Hearth » ajoutée après coup (hearth_update_row) : pas connue de Settings::act.
         if cat == 6 && row == 1 && delta == 0 {
+            self.check_hearth_update(true);
+            self.open_cat_keep(cat);
+            return;
+        }
+        if cat == 6 && row == 2 {
+            let test = i18n::pref("update_channel").as_deref() == Some("test");
+            i18n::set_pref("update_channel", if test { "stable" } else { "test" });
+            *self.hearth_update.borrow_mut() = None;
+            self.ui.set_hearth_upd(false);
             self.check_hearth_update(true);
             self.open_cat_keep(cat);
             return;
@@ -1394,6 +1422,28 @@ impl Shell {
             }
             settings::Outcome::Import => self.import_games(),
             settings::Outcome::ExportLogs => self.export_logs(),
+            settings::Outcome::Location => {
+                self.push_notif("Wi-Fi", &tr("Autorisation de la localisation…"));
+                std::thread::spawn(|| {
+                    // Consentement de l'utilisateur (sa propre ruche, sans droits) puis de la machine (assistant).
+                    for key in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location", r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged"] {
+                        use std::os::windows::process::CommandExt;
+                        let _ = Command::new("reg").args(["add", key, "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"]).creation_flags(0x0800_0000).status();
+                    }
+                    let r = system::admin::request("location-on");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_shell(|s| {
+                            match &r {
+                                Ok(()) => s.push_notif("Wi-Fi", &tr("Localisation autorisée")),
+                                Err(e) => s.push_notif("Wi-Fi", &format!("{} : {e}", tr("échec"))),
+                            }
+                            if s.ui.get_zone() == 3 && s.ui.get_cat() == 2 {
+                                s.open_cat(2);
+                            }
+                        })
+                    });
+                });
+            }
             settings::Outcome::SteamRestore => {
                 self.push_notif("Steam", &tr("Rétablissement des réglages Steam…"));
                 std::thread::spawn(|| {
@@ -1419,7 +1469,7 @@ impl Shell {
                     let r = system::admin::setup();
                     if r.is_ok() {
                         // L'assistant vient d'être (ré)installé à la version courante.
-                        let _ = std::fs::write(stores::base_dir().join("helper-v5.done"), "1");
+                        let _ = std::fs::write(stores::base_dir().join("helper-v6.done"), "1");
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         with_shell(|s| {
@@ -1669,6 +1719,7 @@ impl Shell {
         let hint = self.settings.refresh(cat);
         if cat == 6 {
             self.settings.rows.push(self.hearth_update_row());
+            self.settings.rows.push(self.channel_row());
         }
         self.desktop_sync_rows_with(&hint);
         self.ui.set_shint(hint.into());
@@ -3738,7 +3789,7 @@ fn timed_ms(what: &str, ms: f64) {
 /// clés de `settings.json` abandonnées. Liste fermée : rien d'autre n'est touché.
 fn cleanup_obsolete() {
     let base = stores::base_dir();
-    let mut files: Vec<String> = ["guide.txt", "nav.log", "tick.log", "zone.log", "hotkey-got.log", "scale-debug.log", "helper-v2.done", "helper-v3.done", "helper-v4.done", "lang.log"].iter().map(|s| s.to_string()).collect();
+    let mut files: Vec<String> = ["guide.txt", "nav.log", "tick.log", "zone.log", "hotkey-got.log", "scale-debug.log", "helper-v2.done", "helper-v3.done", "helper-v4.done", "helper-v5.done", "helper-v5.tried", "lang.log"].iter().map(|s| s.to_string()).collect();
     files.extend((0..8).map(|i| format!("hotkey-{i}.log")));
     for f in files {
         let _ = std::fs::remove_file(base.join(f));

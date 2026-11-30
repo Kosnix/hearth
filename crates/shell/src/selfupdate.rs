@@ -12,6 +12,7 @@ use crate::menus::Act;
 use crate::{with_shell, Notif, Shell};
 
 const API: &str = "https://api.github.com/repos/Kosnix/hearth/releases/latest";
+const LIST: &str = "https://api.github.com/repos/Kosnix/hearth/releases?per_page=15";
 const ASSET: &str = "Hearth-Setup.exe";
 const ASSET_PREFIX: &str = "https://github.com/Kosnix/hearth/";
 
@@ -37,8 +38,23 @@ impl Shell {
         if manual {
             self.push_notif("Hearth", &tr("Recherche des mises à jour…"));
         }
+        let test = crate::i18n::pref("update_channel").as_deref() == Some("test");
         std::thread::spawn(move || {
-            let resp = stores::fetch_json(API);
+            // Canal test : la version la plus récente, préversions comprises (`/releases/latest` les ignore).
+            let resp = if test {
+                stores::fetch_json(LIST).and_then(|j| {
+                    j.as_array()?
+                        .iter()
+                        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+                        .max_by(|a, b| {
+                            let (x, y) = (a["tag_name"].as_str().unwrap_or(""), b["tag_name"].as_str().unwrap_or(""));
+                            if newer(x, y) { std::cmp::Ordering::Greater } else if newer(y, x) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }
+                        })
+                        .cloned()
+                })
+            } else {
+                stores::fetch_json(API)
+            };
             let reached = resp.is_some();
             let found = resp.and_then(|j| {
                 let tag = j["tag_name"].as_str()?.to_string();
@@ -64,8 +80,7 @@ impl Shell {
                         s.open_cat_keep(6);
                     }
                     if let Some(f) = found {
-                        let fresh = s.hearth_update.borrow().as_ref().is_none_or(|o| o.0 != f.0);
-                        if fresh {
+                        let fresh = s.hearth_update.borrow().as_ref().is_none_or(|o| o.0 != f.0);                        if fresh {
                             s.hearth_prompted.set(false);
                         }
                         *s.hearth_update.borrow_mut() = Some(f.clone());
