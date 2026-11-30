@@ -95,8 +95,9 @@ fn failure(out: &str) -> String {
         "code Steam Guard requis".into()
     } else if l.contains("not logged on") || l.contains("login failure") || l.contains("no cached credentials") {
         "connexion requise".into()
-    } else if l.contains("no space") || l.contains("disk write failure") {
-        "espace disque insuffisant".into()
+    } else if l.contains("no space") || l.contains("disk write failure") || l.contains("not enough disk") || l.contains("state is 0x202") {
+        // 0x202 : « app state » de SteamCMD pour un disque plein.
+        "espace disque insuffisant (libérez de la place puis réessayez)".into()
     } else {
         out.lines().rev().find(|x| x.trim().len() > 3).unwrap_or("échec").trim().to_string()
     }

@@ -240,7 +240,7 @@ pub fn download_with_progress(url: &str, on_progress: impl FnMut(u64, Option<u64
 }
 
 pub use steam::{client_shutdown as steam_client_shutdown, client_start as steam_client_start, client_user as steam_client_user};
-pub use steam::disable_overlay as steam_disable_overlay;
+pub use steam::{disable_overlay as steam_disable_overlay, restore_overlay as steam_restore_overlay};
 
 /// Visuels d'un jeu sans visuel connu (ajouté à la main…) : recherche par titre sur Steam.
 pub fn resolve_art(title: &str) -> Option<Art> {

@@ -54,9 +54,16 @@ impl Shell {
         }
         // Présents avant chacun de ces lancements : ce qui tournait déjà avant le premier.
         let sets = std::mem::take(&mut *self.ended_pids.borrow_mut());
+        // Réglages > À propos > Fermer les lanceurs après un jeu : tous (défaut), tous sauf Steam, jamais.
+        let mode = crate::i18n::pref("close_launchers").unwrap_or_default();
+        if mode == "none" {
+            return;
+        }
+        let keep_steam = mode == "nosteam";
         let before: HashSet<u32> = sets.iter().skip(1).fold(sets[0].clone(), |acc, s| acc.intersection(s).copied().collect());
         std::thread::spawn(move || {
-            let new: Vec<wm::proctree::Proc> = wm::proctree::snapshot().into_iter().filter(|p| !before.contains(&p.pid) && is_launcher(&p.exe)).collect();
+            let new: Vec<wm::proctree::Proc> =
+                wm::proctree::snapshot().into_iter().filter(|p| !before.contains(&p.pid) && is_launcher(&p.exe) && !(keep_steam && p.exe.starts_with("steam"))).collect();
             let steam = new.iter().any(|p| p.exe == "steam.exe");
             if steam {
                 stores::steam_client_shutdown();

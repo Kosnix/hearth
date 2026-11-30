@@ -20,6 +20,9 @@ pub fn cats() -> Vec<String> {
     CATS.iter().map(|c| tr(c)).collect()
 }
 
+/// Fermeture des lanceurs après un jeu (préférence `close_launchers`) : valeur, libellé.
+pub const LAUNCHER_CLOSE: [(&str, &str); 3] = [("all", "Tous"), ("nosteam", "Tous sauf Steam"), ("none", "Jamais")];
+
 const CONFIRM_SECS: u32 = 15;
 const SLEEP_CHOICES: [u32; 5] = [0, 15, 30, 60, 120];
 const SCREEN_CHOICES: [u32; 6] = [0, 5, 10, 15, 30, 60];
@@ -129,6 +132,10 @@ pub enum Outcome {
     Oobe,
     Desktop,
     Import,
+    /// Journaux de Hearth copiés sur une clé USB.
+    ExportLogs,
+    /// Superposition et Steam Cloud rétablis dans la configuration Steam.
+    SteamRestore,
     SoundPicker(bool),
     CheckUpdates(bool),
     BtScan,
@@ -449,6 +456,11 @@ impl Settings {
                 v.push(row("Assistant de démarrage", tr("Revoir"), false));
                 v.push(row("Ouvrir la version bureau", String::new(), false));
                 v.push(row("Importer mes jeux", String::new(), false));
+                v.push(row("Exporter les journaux", tr("sur une clé USB"), false));
+                v.push(row("Réglages Steam modifiés par Hearth", tr("Rétablir la superposition et Steam Cloud"), false));
+                let lc = i18n::pref("close_launchers");
+                let lc = LAUNCHER_CLOSE.iter().find(|(k, _)| Some(*k) == lc.as_deref()).unwrap_or(&LAUNCHER_CLOSE[0]).1;
+                v.push(row("Fermer les lanceurs après un jeu", tr(lc), true));
                 // En dernier : les lignes actionnables au-dessus gardent leur position.
                 if let Some(l) = &s.data.link {
                     v.push(row("Réseau", format!("{}  ·  {}", l.name, l.ip), false));
@@ -528,6 +540,13 @@ impl Settings {
             (11, r, 0) if r as usize == s.data.about.len() + 1 => out = Outcome::Oobe,
             (11, r, 0) if r as usize == s.data.about.len() + 2 => out = Outcome::Desktop,
             (11, r, 0) if r as usize == s.data.about.len() + 3 => out = Outcome::Import,
+            (11, r, 0) if r as usize == s.data.about.len() + 4 => out = Outcome::ExportLogs,
+            (11, r, 0) if r as usize == s.data.about.len() + 5 => out = Outcome::SteamRestore,
+            (11, r, d) if r as usize == s.data.about.len() + 6 && d != 0 => {
+                let i = LAUNCHER_CLOSE.iter().position(|(k, _)| Some(*k) == i18n::pref("close_launchers").as_deref()).unwrap_or(0) as i32;
+                let n = (i + d).clamp(0, LAUNCHER_CLOSE.len() as i32 - 1) as usize;
+                i18n::set_pref("close_launchers", LAUNCHER_CLOSE[n].0);
+            }
             (13, 3, 0) => {
                 theme::reset();
                 out = Outcome::ThemeChanged;

@@ -29,6 +29,7 @@ mod selfupdate;
 mod winupd;
 mod visuals;
 mod leftovers;
+mod diag;
 mod playtime;
 mod prefs;
 mod settings;
@@ -39,6 +40,14 @@ slint::include_modules!();
 /// Code de sortie lu par le superviseur : ouvrir le bureau Windows.
 const EXIT_DESKTOP: i32 = 10;
 const MAIN_TITLE: &str = "Hearth";
+/// Code de sortie : rendu figé détecté (le superviseur relance en rendu logiciel).
+const EXIT_FROZEN: i32 = 12;
+/// Horodatage (ms) de la dernière image rendue par la fenêtre principale.
+static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
 const GUIDE_TITLE: &str = "Hearth Guide";
 const SPLASH_TITLE: &str = "Hearth Splash";
 const PAD_TITLE: &str = "Hearth Pad";
@@ -256,6 +265,9 @@ struct Shell {
     slide_init: RefCell<Vec<f32>>,
     slide_t0: Cell<Option<std::time::Instant>>,
     slide_timer: slint::Timer,
+    /// Écran principal au démarrage, et secondes depuis qu'il a changé (voir screen_tick).
+    screen0: std::cell::OnceCell<(i32, i32, i32, i32)>,
+    screen_changed: Cell<u8>,
     guess_title: RefCell<String>,
     notifs: Rc<VecModel<Notif>>,
     toast_gen: Cell<u32>,
@@ -460,6 +472,8 @@ fn main() -> Result<(), slint::PlatformError> {
         slide_init: RefCell::new(vec![]),
         slide_t0: Cell::new(None),
         slide_timer: slint::Timer::default(),
+        screen0: std::cell::OnceCell::new(),
+        screen_changed: Cell::new(0),
         guess_title: RefCell::new(String::new()),
         notifs: Rc::new(VecModel::default()),
         toast_gen: Cell::new(0),
@@ -814,10 +828,13 @@ fn main() -> Result<(), slint::PlatformError> {
     shell.start_art();
     shell.auto_launch_options();
     shell.refresh_owned();
-    // Diagnostic de latence (HEARTH_PERF) : délai entre l'ordre de navigation et l'image suivante réellement rendue.
-    if std::env::var_os("HEARTH_PERF").is_some() {
-        let _ = shell.ui.window().set_rendering_notifier(|state, _| {
-            if let slint::RenderingState::AfterRendering = state {
+    // Témoin de rendu (chien de garde ci-dessous) ; avec HEARTH_PERF, délai entre l'ordre de navigation
+    // et l'image suivante réellement rendue.
+    let perf = std::env::var_os("HEARTH_PERF").is_some();
+    let _ = shell.ui.window().set_rendering_notifier(move |state, _| {
+        if let slint::RenderingState::AfterRendering = state {
+            LAST_FRAME.store(unix_ms(), std::sync::atomic::Ordering::Relaxed);
+            if perf {
                 if let Some(t) = input::take_last_input() {
                     use std::io::Write;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(games_file().with_file_name("perf.log")) {
@@ -825,8 +842,33 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
+        }
+    });
+    // Chien de garde : une image est demandée toutes les 5 s ; si trois demandes de suite restent sans
+    // image alors que la console est devant (rendu GPU figé, déjà vu avec femtovg), la console quitte
+    // avec le code 12 : le superviseur la relance en rendu logiciel.
+    let watchdog = slint::Timer::default();
+    {
+        let s = shell.clone();
+        let missed = Cell::new(0u8);
+        let asked = Cell::new(0u64);
+        watchdog.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || {
+            let last = LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            let visible = wm::find_window(MAIN_TITLE).is_some_and(|h| h == wm::foreground() && wm::is_visible(h));
+            if asked.get() != 0 && last < asked.get() && visible {
+                missed.set(missed.get() + 1);
+                if missed.get() >= 3 {
+                    wm::cursor::restore();
+                    std::process::exit(EXIT_FROZEN);
+                }
+            } else {
+                missed.set(0);
+            }
+            asked.set(unix_ms());
+            s.ui.window().request_redraw();
         });
     }
+    std::mem::forget(watchdog);
     let s = shell.clone();
     shell.ui.on_avatar_photo({
         let s = shell.clone();
@@ -1351,6 +1393,20 @@ impl Shell {
                 });
             }
             settings::Outcome::Import => self.import_games(),
+            settings::Outcome::ExportLogs => self.export_logs(),
+            settings::Outcome::SteamRestore => {
+                self.push_notif("Steam", &tr("Rétablissement des réglages Steam…"));
+                std::thread::spawn(|| {
+                    let ok = stores::steam_restore_overlay();
+                    // Ne plus les recouper automatiquement au prochain jeu Steam.
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if ok {
+                            i18n::set_pref("steam_cfg_v2", "restored");
+                        }
+                        with_shell(|s| s.push_notif("Steam", &tr(if ok { "Superposition et Steam Cloud rétablis" } else { "Impossible : Steam n'a jamais été connecté sur ce PC" })))
+                    });
+                });
+            }
             settings::Outcome::SoundPicker(music) => self.sound_picker(music),
             settings::Outcome::ThemeChanged => {
                 self.apply_theme();
@@ -1972,6 +2028,7 @@ impl Shell {
     fn tick(&self) {
         self.oobe_guard();
         self.reclaim_focus();
+        self.screen_tick();
         if desktop::request_file().exists() {
             let _ = std::fs::remove_file(desktop::request_file());
             self.desktop_open();
@@ -3260,6 +3317,29 @@ impl Shell {
         self.lib_last.set((-1, 0));
         self.ui.set_sel(sel as i32);
         self.ui.set_lsel(lsel as i32);
+    }
+
+    /// Écran principal changé (TV branchée, autre définition) depuis le démarrage : l'échelle de
+    /// l'interface est calculée au lancement, Hearth se relance donc tout seul. Pas pendant un jeu
+    /// (certains changent la définition le temps de la partie) ni un téléchargement ; il faut que le
+    /// changement dure 5 s (branchement en cours, écran qui se réveille).
+    fn screen_tick(&self) {
+        let now = wm::primary_monitor();
+        let start = *self.screen0.get_or_init(|| now);
+        if now == start || now.2 <= 0 || now.3 <= 0 {
+            self.screen_changed.set(0);
+            return;
+        }
+        let busy = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some() || self.bigpic_active() || self.splash_tile.get().is_some() || self.downloads_busy() || self.hearth_dl.borrow().is_some();
+        if busy || !wm::foreground_is_mine() {
+            self.screen_changed.set(0);
+            return;
+        }
+        let n = self.screen_changed.get() + 1;
+        self.screen_changed.set(n);
+        if n >= 5 {
+            power_do(3);
+        }
     }
 
     /// L'ordre des jeux a changé : chaque jaquette part de son ancienne place et glisse vers la nouvelle

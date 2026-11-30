@@ -361,6 +361,16 @@ pub fn window_title(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// La fenêtre couvre-t-elle tout son écran (plein écran, sans bordure) ?
+pub fn covers_monitor(h: HWND) -> bool {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    let m = monitor_rect(h);
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
 /// Overlay : style d'une fenêtre qui ne prend jamais le focus et n'apparaît pas dans Alt+Tab.
 pub fn make_overlay(h: HWND) {
     unsafe {

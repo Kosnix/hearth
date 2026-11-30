@@ -15,9 +15,16 @@ pub fn steam_installed() -> bool {
     stores::all().iter().any(|s| s.name() == "Steam" && s.detected())
 }
 
-/// Fenêtre Big Picture de Steam (titre « Steam Big Picture Mode »).
+/// Fenêtre Big Picture de Steam : titre « … Big Picture … », ou, si Steam le change ou le traduit,
+/// fenêtre de Steam en plein écran qui n'est pas sa fenêtre principale (« Steam »).
 fn window() -> Option<wm::HWND> {
-    wm::main_windows().into_iter().find(|&h| matches!(wm::exe_name(h).as_str(), "steamwebhelper.exe" | "steam.exe") && wm::window_title(h).to_lowercase().contains("big picture"))
+    wm::main_windows().into_iter().find(|&h| {
+        if !matches!(wm::exe_name(h).as_str(), "steamwebhelper.exe" | "steam.exe") {
+            return false;
+        }
+        let title = wm::window_title(h).to_lowercase();
+        title.contains("big picture") || (!title.is_empty() && title != "steam" && wm::covers_monitor(h))
+    })
 }
 
 /// La fenêtre `h` appartient-elle à Steam ou à un processus lancé par lui (un jeu) ?

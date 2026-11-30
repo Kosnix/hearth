@@ -248,6 +248,17 @@ fn steam_running() -> bool {
 /// Steam réécrit sa configuration en se fermant : on l'arrête proprement, on modifie, l'appelant le relance. Bloquant.
 /// Renvoie faux si aucun compte n'a encore de configuration locale.
 pub fn disable_overlay() -> bool {
+    set_overlay_cloud("0")
+}
+
+/// Rétablit la superposition Steam et la synchronisation Steam Cloud coupées par `disable_overlay`
+/// (Steam Input reste coupé pour les manettes : sinon Steam accapare le bouton guide). Bloquant ;
+/// Steam est arrêté pour la modification, à relancer par l'appelant.
+pub fn restore_overlay() -> bool {
+    set_overlay_cloud("1")
+}
+
+fn set_overlay_cloud(v: &str) -> bool {
     let Some(r) = root() else { return false };
     // Compte actif uniquement (capturé avant l'arrêt de Steam, qui remet le registre à 0) : sinon la
     // coupure de la synchro cloud toucherait aussi les comptes d'autres personnes ayant déjà utilisé
@@ -283,14 +294,17 @@ pub fn disable_overlay() -> bool {
     for f in files {
         let Ok(text) = std::fs::read_to_string(&f) else { continue };
         // Superposition coupée ; synchronisation cloud coupée (ses fenêtres de conflit bloquent le lancement des jeux).
-        let step1 = patch_overlay(&text);
-        let step2 = patch_cloud(step1.as_deref().unwrap_or(&text));
+        let step1 = patch_overlay(&text, v);
+        let step2 = patch_cloud(step1.as_deref().unwrap_or(&text), v);
         if let Some(new) = step2.or(step1) {
             let _ = std::fs::copy(&f, f.with_extension("vdf.hearth-bak"));
             let _ = std::fs::write(&f, new);
         }
     }
     let cfg = r.join("config").join("config.vdf");
+    if v == "1" {
+        return true;
+    }
     if let Ok(text) = std::fs::read_to_string(&cfg) {
         if let Some(new) = patch_input(&text) {
             let _ = std::fs::copy(&cfg, cfg.with_extension("vdf.hearth-bak"));
@@ -301,20 +315,20 @@ pub fn disable_overlay() -> bool {
 }
 
 /// Ajoute/force `"EnableGameOverlay" "0"` dans le bloc `"system"` de localconfig.vdf.
-fn patch_overlay(text: &str) -> Option<String> {
+fn patch_overlay(text: &str, v: &str) -> Option<String> {
     if let Some(i) = text.find("\"EnableGameOverlay\"") {
         let line_end = text[i..].find('\n').map_or(text.len(), |n| i + n);
         let line = &text[i..line_end];
-        if line.trim_end().ends_with("\"0\"") {
+        if line.trim_end().ends_with(&format!("\"{v}\"")) {
             return None;
         }
-        return Some(format!("{}\"EnableGameOverlay\"\t\t\"0\"{}", &text[..i], &text[line_end..]));
+        return Some(format!("{}\"EnableGameOverlay\"\t\t\"{v}\"{}", &text[..i], &text[line_end..]));
     }
     // Recherche sur le texte d'origine (une copie en minuscules peut changer la longueur de certains
     // caractères, et ses positions tomber au milieu d'un caractère : plantage).
     let key = ["\"system\"", "\"System\"", "\"SYSTEM\""].iter().filter_map(|k| text.find(k)).min()?;
     let brace = key + text[key..].find('{')?;
-    Some(format!("{}\n\t\t\"EnableGameOverlay\"\t\t\"0\"{}", &text[..=brace], &text[brace + 1..]))
+    Some(format!("{}\n\t\t\"EnableGameOverlay\"\t\t\"{v}\"{}", &text[..=brace], &text[brace + 1..]))
 }
 
 
@@ -345,17 +359,17 @@ fn patch_input(text: &str) -> Option<String> {
 }
 
 /// Désactive la synchronisation Steam Cloud (`"cloudenabled" "0"` dans le bloc `"Steam"` de localconfig.vdf).
-fn patch_cloud(text: &str) -> Option<String> {
+fn patch_cloud(text: &str, v: &str) -> Option<String> {
     let mut out: Vec<String> = text.lines().map(String::from).collect();
     if let Some(l) = out.iter_mut().find(|l| l.to_lowercase().contains("\"cloudenabled\"")) {
-        if l.trim_end().ends_with("\"0\"") {
+        if l.trim_end().ends_with(&format!("\"{v}\"")) {
             return None;
         }
-        *l = "\t\t\t\t\"cloudenabled\"\t\t\"0\"".to_string();
+        *l = format!("\t\t\t\t\"cloudenabled\"\t\t\"{v}\"");
         return Some(out.join("\n") + "\n");
     }
     let i = out.iter().position(|l| l.trim() == "\"Steam\"")?;
     let brace = i + out[i..].iter().position(|l| l.trim() == "{")?;
-    out.insert(brace + 1, "\t\t\t\t\"cloudenabled\"\t\t\"0\"".to_string());
+    out.insert(brace + 1, format!("\t\t\t\t\"cloudenabled\"\t\t\"{v}\""));
     Some(out.join("\n") + "\n")
 }

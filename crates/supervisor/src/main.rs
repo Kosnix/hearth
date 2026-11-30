@@ -57,7 +57,7 @@ fn supervise() {
         if crashes.iter().any(|t| t.elapsed() < CRASH_WINDOW) {
             cmd.env("HEARTH_BACKEND", "winit-software");
         }
-        let code = cmd.status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let code = run_watched(&mut cmd);
         // Quelle que soit la sortie : les manettes Sony redeviennent visibles hors de Hearth.
         hidhide_release();
         // Le shell masque le curseur hors de Hearth : on le rétablit à chaque sortie (plantage, retour au bureau).
@@ -88,6 +88,35 @@ fn supervise() {
             continue;
         }
         thread::sleep(Duration::from_millis(500 * crashes.len() as u64));
+    }
+}
+
+/// Lance la console et attend sa fin. Si sa fenêtre ne répond plus pendant 20 s d'affilée (fil de
+/// l'interface bloqué), elle est arrêtée : traité comme un plantage, d'où une relance en rendu logiciel.
+/// (Un rendu figé mais une interface qui répond est détecté par la console elle-même : code 12.)
+fn run_watched(cmd: &mut Command) -> i32 {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsHungAppWindow};
+    let Ok(mut child) = cmd.spawn() else { return -1 };
+    let mut hung = 0;
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            return st.code().unwrap_or(-1);
+        }
+        thread::sleep(Duration::from_secs(2));
+        let frozen = unsafe {
+            FindWindowW(None, w!("Hearth")).ok().filter(|h| !h.is_invalid()).is_some_and(|h| {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                pid == child.id() && IsHungAppWindow(h).as_bool()
+            })
+        };
+        hung = if frozen { hung + 1 } else { 0 };
+        if hung >= 10 {
+            log("console sans réponse depuis 20 s : arrêtée");
+            let _ = child.kill();
+            let _ = child.wait();
+            return -2;
+        }
     }
 }
 
