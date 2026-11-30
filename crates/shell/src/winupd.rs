@@ -98,7 +98,7 @@ impl Shell {
                     });
                 }
             });
-            let r = if system::admin::enabled() { system::admin::request_for("wu-install", 4 * 3600) } else { Err(tr("autorisation administrateur nécessaire (Réglages > Comptes)")) };
+            let r = if system::admin::enabled() { system::admin::request_for("wu-install", 175 * 60) } else { Err(tr("autorisation administrateur nécessaire (Réglages > Comptes)")) };
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             let reboot = system::updates::reboot_required();
             let _ = slint::invoke_from_event_loop(move || {

@@ -86,7 +86,7 @@ impl Shell {
             let thumbs: Vec<Option<crate::imgload::Buf>> = std::thread::scope(|sc| {
                 let chunks: Vec<_> = choices
                     .chunks(choices.len().div_ceil(4).max(1))
-                    .map(|c| sc.spawn(move || c.iter().map(|ch| stores::fetch_thumb(&ch.thumb).and_then(|p| crate::imgload::decode(&p, w * 2, h * 2))).collect::<Vec<_>>()))
+                    .map(|c| sc.spawn(move || c.iter().map(|ch| stores::fetch_thumb(&ch.thumb).and_then(|p| crate::imgload::decode(&p, w, h))).collect::<Vec<_>>()))
                     .collect();
                 chunks.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
             });

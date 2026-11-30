@@ -250,6 +250,8 @@ struct Shell {
     shift_prev: Cell<Option<bool>>,
     /// Processus présents au lancement de chaque jeu (par tuile) : voir leftovers.
     launch_pids: RefCell<std::collections::HashMap<usize, std::collections::HashSet<u32>>>,
+    /// Jeux finis pendant qu'un autre tournait encore : processus présents à leur lancement.
+    ended_pids: RefCell<Vec<std::collections::HashSet<u32>>>,
     /// Glissement des jaquettes quand l'ordre change : décalages de départ, début, minuterie.
     slide_init: RefCell<Vec<f32>>,
     slide_t0: Cell<Option<std::time::Instant>>,
@@ -454,6 +456,7 @@ fn main() -> Result<(), slint::PlatformError> {
         art_pick: RefCell::new(None),
         shift_prev: Cell::new(None),
         launch_pids: RefCell::new(Default::default()),
+        ended_pids: RefCell::new(vec![]),
         slide_init: RefCell::new(vec![]),
         slide_t0: Cell::new(None),
         slide_timer: slint::Timer::default(),
@@ -542,7 +545,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let s = shell.clone();
     shell.ui.on_onboard_pick(move |i| s.onboard_pick(i as usize));
     // Indications de bouton en bas de l'écran cliquables : l'action du bouton de manette correspondant.
-    shell.ui.global::<HintBus>().on_press(|btn| {
+    // (aussi dans le guide, affiché par-dessus un jeu : la souris peut y servir).
+    let hint = |btn: i32| {
         let nav = match btn {
             0 => Nav::Accept,
             1 => Nav::Back,
@@ -554,7 +558,9 @@ fn main() -> Result<(), slint::PlatformError> {
             _ => return,
         };
         with_shell(|s| s.on_nav(nav));
-    });
+    };
+    shell.ui.global::<HintBus>().on_press(hint);
+    shell.guide.global::<HintBus>().on_press(hint);
     let s = shell.clone();
     shell.ui.on_nav_key(move |a| {
         s.kb_last.set(Some(std::time::Instant::now()));
@@ -715,14 +721,21 @@ fn main() -> Result<(), slint::PlatformError> {
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
     // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée.
     let marker = stores::base_dir().join("helper-v5.done");
-    if !marker.exists() && oobe::is_done() {
-        // Marqueur global (tous profils), posé avant la tentative : jamais plus d'une invite par version.
-        let _ = std::fs::write(&marker, "1");
-        std::thread::spawn(|| {
+    // Invite refusée ou restée sans réponse (personne devant l'écran) : nouvel essai au plus une fois par jour,
+    // avec une notification qui dit quoi faire (le marqueur n'est posé qu'après réussite).
+    let tried = stores::base_dir().join("helper-v5.tried");
+    let recent = std::fs::metadata(&tried).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(24 * 3600));
+    if !marker.exists() && !recent && oobe::is_done() {
+        let _ = std::fs::write(&tried, "1");
+        std::thread::spawn(move || {
             use std::os::windows::process::CommandExt;
             if system::admin::setup().is_err() {
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_shell(|s| s.push_notif(&tr("Autorisation administrateur"), &tr("Non accordée : mises à jour de Windows et veille prolongée indisponibles (Réglages > Comptes)")))
+                });
                 return;
             }
+            let _ = std::fs::write(&marker, "1");
             let present = std::process::Command::new("sc").args(["query", "ViGEmBus"]).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success());
             if !present {
                 let _ = system::install::winget("ViGEm.ViGEmBus");
@@ -774,6 +787,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     Shell::schedule_updates();
     Shell::schedule_hearth_updates();
+    Shell::report_update_failure();
     let s = shell.clone();
     let upd = slint::Timer::default();
     upd.start(slint::TimerMode::Repeated, Duration::from_secs(6 * 3600), move || s.check_updates(false));
@@ -933,7 +947,7 @@ impl Shell {
                 if known.lines().any(|l| l.eq_ignore_ascii_case(&path)) || !system::admin::enabled() {
                     return;
                 }
-                if system::admin::request(&format!("firewall {path}")).is_ok() {
+                if system::admin::try_request(&format!("firewall {path}")).is_ok() {
                     use std::io::Write;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&list) {
                         let _ = writeln!(f, "{path}");
@@ -968,11 +982,24 @@ impl Shell {
     fn power_ask(&self, a: i32) {
         let dl = self.dl.borrow().iter().any(|d| matches!(d.state, scmd::DlState::Active | scmd::DlState::Queued)) || self.hearth_dl.borrow().is_some() || self.wu_busy();
         let game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some();
-        if !dl && !game {
+        // Redémarrer/éteindre ferment les applications d'office : prévenir si une fenêtre d'une autre
+        // application est ouverte (travail non enregistré), clients de boutique et Hearth exceptés.
+        let apps = matches!(a, 1 | 2)
+            && wm::main_windows().into_iter().any(|h| {
+                let exe = wm::exe_name(h);
+                wm::window_pid(h) != std::process::id() && !exe.starts_with("hearth") && !matches!(exe.as_str(), "explorer.exe" | "steam.exe" | "steamwebhelper.exe") && !leftovers::is_launcher(&exe)
+            });
+        if !dl && !game && !apps {
             power_do(a);
             return;
         }
-        let what = tr(if dl { "Un téléchargement est en cours" } else { "Un jeu est en cours" });
+        let what = tr(if dl {
+            "Un téléchargement est en cours"
+        } else if game {
+            "Un jeu est en cours"
+        } else {
+            "Des applications sont ouvertes : ce qui n'est pas enregistré sera perdu"
+        });
         let label = tr(match a {
             0 => "Mettre en veille quand même",
             1 => "Redémarrer quand même",
@@ -1041,6 +1068,8 @@ impl Shell {
     fn shift_hold(&self, on: bool) {
         let osk = input::osk_open();
         if !osk && self.ui.get_zone() != 4 {
+            // Clavier refermé pendant l'appui : rien à restaurer à sa prochaine ouverture.
+            self.shift_prev.set(None);
             return;
         }
         let cur = if osk { self.pad_up.get() } else { self.settings.kb_shift() };
@@ -1332,6 +1361,10 @@ impl Shell {
                 self.push_notif(&tr("Autorisation administrateur"), &tr("Autorisation administrateur requise : acceptez la fenêtre Windows (une seule fois)"));
                 std::thread::spawn(|| {
                     let r = system::admin::setup();
+                    if r.is_ok() {
+                        // L'assistant vient d'être (ré)installé à la version courante.
+                        let _ = std::fs::write(stores::base_dir().join("helper-v5.done"), "1");
+                    }
                     let _ = slint::invoke_from_event_loop(move || {
                         with_shell(|s| {
                             match r {
@@ -3030,6 +3063,9 @@ impl Shell {
             self.hide_splash();
             // Le jeu s'est arrêté avant d'ouvrir sa fenêtre : on le dit, plutôt qu'un retour muet à l'accueil.
             if gave_up_exe && !shown_exe {
+                if let Some(t) = tile {
+                    self.close_leftovers(t);
+                }
                 if let Some(name) = tile.and_then(|t| self.games.borrow().get(t).map(|g| g.name.clone())) {
                     self.push_notif(&name, &tr("Le jeu s'est fermé au démarrage"));
                 }
@@ -3510,9 +3546,14 @@ impl Shell {
     /// Jeux lancés par un client de boutique : retrouve leur fenêtre au premier plan après le lancement, et détecte leur fin.
     fn track_ext_game(&self) {
         if let Some((tile, t0)) = self.ext_pending.get() {
-            if t0.elapsed() > Duration::from_secs(240) {
+            // 10 min : une première compilation de shaders ou une mise à jour au lancement peut être longue.
+            // Les fenêtres des lanceurs (EA, Ubisoft, Rockstar…) ne sont jamais prises pour celle du jeu.
+            let mut skip = vec!["explorer.exe", "hearth-shell.exe", "hearth.exe", "cmd.exe"];
+            skip.extend_from_slice(leftovers::LAUNCHERS);
+            if t0.elapsed() > Duration::from_secs(600) {
                 self.ext_pending.set(None);
-            } else if let Some(h) = wm::foreground_game(&["steam.exe", "steamwebhelper.exe", "explorer.exe", "hearth-shell.exe", "hearth.exe", "cmd.exe"]) {
+                self.close_leftovers(tile);
+            } else if let Some(h) = wm::foreground_game(&skip) {
                 let tree = wm::ProcTree::new(wm::window_pid(h));
                 *self.ext_game.borrow_mut() = Some(ExtGame { tile, hwnd: h, started: std::time::Instant::now(), closing: false, tree, lost: None });
                 self.ext_pending.set(None);
@@ -3705,7 +3746,7 @@ fn spawn_hidhide() {
                 }
                 continue;
             }
-            let r = system::hidhide::enable(&exe).or_else(|_| system::admin::request(&format!("hidhide-on {exe}")));
+            let r = system::hidhide::enable(&exe).or_else(|_| system::admin::try_request(&format!("hidhide-on {exe}")));
             if let Err(e) = r {
                 eprintln!("HidHide : {e}");
             }

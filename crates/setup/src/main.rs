@@ -4,6 +4,7 @@
 //! traduction de la console : seulement ces deux langues, l'anglais restant le repli pour les autres).
 #![windows_subsystem = "windows"]
 
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -73,7 +74,14 @@ fn run() -> Result<(), String> {
     // copie peut dépasser un court délai fixe sur une machine chargée (antivirus, disque lent) — on
     // retente plutôt que de risquer un échec intermittent de `install` juste après le `taskkill`.
     for p in ["hearth.exe", "hearth-shell.exe"] {
-        let _ = Command::new("taskkill").args(["/F", "/IM", p]).output();
+        let _ = Command::new("taskkill").args(["/F", "/IM", p]).creation_flags(0x0800_0000).output();
+    }
+    // Hearth tué d'office ne lève pas le masquage HidHide des manettes Sony : sans ça, elles restent
+    // invisibles hors de Hearth (et ses copies Xbox ont disparu avec lui).
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let hh = PathBuf::from(pf).join("Nefarius Software Solutions").join("HidHide");
+    if let Some(cli) = [hh.join("HidHideCLI.exe"), hh.join("x64").join("HidHideCLI.exe")].into_iter().find(|p| p.is_file()) {
+        let _ = Command::new(cli).arg("--cloak-off").creation_flags(0x0800_0000).output();
     }
     let mut last = Err("hearth.exe install".to_string());
     for attempt in 0..15 {

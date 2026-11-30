@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use crate::Shell;
 
 /// Clients de boutique et lanceurs (noms d'exécutables en minuscules).
-const LAUNCHERS: &[&str] = &[
+pub const LAUNCHERS: &[&str] = &[
     "steam.exe",
     "steamwebhelper.exe",
     "epicgameslauncher.exe",
@@ -33,6 +33,10 @@ const LAUNCHERS: &[&str] = &[
     "itch.exe",
 ];
 
+pub fn is_launcher(exe: &str) -> bool {
+    LAUNCHERS.contains(&exe)
+}
+
 impl Shell {
     /// Au lancement d'un jeu : processus déjà présents (référence pour savoir ce qui a été démarré pour lui).
     pub fn launch_snapshot(&self, tile: usize) {
@@ -40,15 +44,19 @@ impl Shell {
         self.launch_pids.borrow_mut().insert(tile, pids);
     }
 
-    /// Le jeu est fini : ferme les lanceurs apparus depuis son lancement (Steam proprement, les autres d'office).
+    /// Le jeu est fini. Tant qu'un autre jeu (ou Big Picture) tourne, rien n'est fermé : il peut avoir
+    /// besoin du même client ; la fermeture est faite à la fin du dernier, pour tous les jeux finis entre-temps.
     pub fn close_leftovers(&self, tile: usize) {
         let Some(before) = self.launch_pids.borrow_mut().remove(&tile) else { return };
-        // Un autre jeu encore en cours peut avoir besoin du même client.
-        if !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.bigpic_active() {
+        self.ended_pids.borrow_mut().push(before);
+        if !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some() || self.bigpic_active() {
             return;
         }
+        // Présents avant chacun de ces lancements : ce qui tournait déjà avant le premier.
+        let sets = std::mem::take(&mut *self.ended_pids.borrow_mut());
+        let before: HashSet<u32> = sets.iter().skip(1).fold(sets[0].clone(), |acc, s| acc.intersection(s).copied().collect());
         std::thread::spawn(move || {
-            let new: Vec<wm::proctree::Proc> = wm::proctree::snapshot().into_iter().filter(|p| !before.contains(&p.pid) && LAUNCHERS.contains(&p.exe.as_str())).collect();
+            let new: Vec<wm::proctree::Proc> = wm::proctree::snapshot().into_iter().filter(|p| !before.contains(&p.pid) && is_launcher(&p.exe)).collect();
             let steam = new.iter().any(|p| p.exe == "steam.exe");
             if steam {
                 stores::steam_client_shutdown();

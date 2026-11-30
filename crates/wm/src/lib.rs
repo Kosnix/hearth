@@ -499,15 +499,24 @@ pub fn focus_window_of(exes: &[&str]) -> bool {
                 continue;
             }
         }
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(h, &mut r);
-        }
-        if r.right - r.left < MIN_W || r.bottom - r.top < MIN_H || !exes.contains(&exe_name(h).as_str()) {
+        if !exes.contains(&exe_name(h).as_str()) {
             continue;
         }
+        // Une fenêtre réduite a une taille de quelques pixels : restaurée d'abord, sa vraie taille ensuite
+        // (sinon la fenêtre de connexion de Steam, réduite par Hearth, n'était jamais ramenée devant).
+        let mut r = RECT::default();
         unsafe {
-            if IsIconic(h).as_bool() {
+            let iconic = IsIconic(h).as_bool();
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if iconic && GetWindowPlacement(h, &mut p).is_ok() {
+                r = p.rcNormalPosition;
+            } else {
+                let _ = GetWindowRect(h, &mut r);
+            }
+            if r.right - r.left < MIN_W || r.bottom - r.top < MIN_H {
+                continue;
+            }
+            if iconic {
                 let _ = ShowWindow(h, SW_RESTORE);
             }
         }

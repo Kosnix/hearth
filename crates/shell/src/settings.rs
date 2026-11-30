@@ -829,8 +829,16 @@ fn account_rows(accounts: &[(String, bool, Option<String>)]) -> Vec<(String, Str
             continue;
         }
         if name == "@admin" {
-            let value = if *detected { tr("Activée") } else { tr("Activer (une seule fois)") };
-            v.push((tr("Autorisation administrateur"), value, if *detected { Act::None } else { Act::Admin }));
+            // Activée mais d'une version antérieure (invite de mise à jour non validée) : à refaire.
+            let current = *detected && stores::base_dir().join("helper-v5.done").exists();
+            let value = if current {
+                tr("Activée")
+            } else if *detected {
+                tr("Mettre à jour (une validation Windows)")
+            } else {
+                tr("Activer (une seule fois)")
+            };
+            v.push((tr("Autorisation administrateur"), value, if current { Act::None } else { Act::Admin }));
             continue;
         }
         if name == "GOG" {

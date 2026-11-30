@@ -319,3 +319,10 @@ pub fn norm_title(title: &str) -> String {
 pub fn fetch_json(url: &str) -> Option<serde_json::Value> {
     http::get_json(url, &[("User-Agent", "Hearth"), ("Accept", "application/vnd.github+json")])
 }
+
+/// Empreinte SHA-256 (hexadécimal minuscule), pour vérifier un fichier téléchargé.
+pub fn sha256_hex(data: &[u8]) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then(|| out.iter().map(|b| format!("{b:02x}")).collect())
+}

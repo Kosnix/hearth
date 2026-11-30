@@ -42,7 +42,13 @@ impl Shell {
             let reached = resp.is_some();
             let found = resp.and_then(|j| {
                 let tag = j["tag_name"].as_str()?.to_string();
-                let url = j["assets"].as_array()?.iter().find(|a| a["name"] == ASSET)?["browser_download_url"].as_str()?.to_string();
+                let asset = j["assets"].as_array()?.iter().find(|a| a["name"] == ASSET)?;
+                let url = asset["browser_download_url"].as_str()?.to_string();
+                // Empreinte publiée par GitHub (« sha256:… ») : jointe à l'adresse, vérifiée après téléchargement.
+                let url = match asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
+                    Some(d) => format!("{url}#sha256={d}"),
+                    None => url,
+                };
                 (url.starts_with(ASSET_PREFIX) && newer(&tag, env!("HEARTH_VERSION"))).then_some((tag.trim_start_matches('v').to_string(), url))
             });
             let _ = slint::invoke_from_event_loop(move || {
@@ -88,7 +94,7 @@ impl Shell {
 
     /// Appelé chaque seconde : propose la mise à jour quand la console est libre (pas en jeu, pas dans un menu).
     pub fn maybe_prompt_hearth_update(&self) {
-        if self.hearth_prompted.get() || !matches!(self.ui.get_zone(), 0 | 1) || !self.running.borrow().is_empty() || self.oobe_active() {
+        if self.hearth_prompted.get() || !matches!(self.ui.get_zone(), 0 | 1) || !self.running.borrow().is_empty() || self.oobe_active() || self.downloads_busy() {
             return;
         }
         let Some((ver, _)) = self.hearth_update.borrow().clone() else { return };
@@ -112,6 +118,15 @@ impl Shell {
             return; // déjà en cours
         }
         let Some((_, url)) = self.hearth_update.borrow().clone() else { return };
+        // L'installateur ferme Hearth d'office : SteamCMD et les mises à jour de Windows seraient coupés en route.
+        if self.downloads_busy() {
+            self.push_notif("Hearth", &tr("Mise à jour possible à la fin des téléchargements en cours"));
+            return;
+        }
+        let (url, digest) = match url.split_once("#sha256=") {
+            Some((u, d)) => (u.to_string(), Some(d.to_lowercase())),
+            None => (url, None),
+        };
         let counters = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
         *self.hearth_dl.borrow_mut() = Some(counters.clone());
         self.dl_refresh();
@@ -123,7 +138,9 @@ impl Shell {
                 c2.0.store(done, Ordering::Relaxed);
                 c2.1.store(total.unwrap_or(0), Ordering::Relaxed);
             });
-            let ok = bytes.is_some_and(|b| b.len() > 1_000_000 && b.starts_with(b"MZ") && std::fs::write(&path, b).is_ok());
+            // Fichier altéré ou incomplet : refusé si son empreinte ne correspond pas à celle publiée.
+            let intact = |b: &[u8]| digest.as_ref().is_none_or(|d| stores::sha256_hex(b).as_ref() == Some(d));
+            let ok = bytes.is_some_and(|b| b.len() > 1_000_000 && b.starts_with(b"MZ") && intact(&b) && std::fs::write(&path, b).is_ok());
             let started = ok && std::process::Command::new(&path).arg("/S").creation_flags(0x0000_0008 | 0x0800_0000).spawn().is_ok();
             let _ = slint::invoke_from_event_loop(move || {
                 with_shell(|s| {
@@ -140,6 +157,21 @@ impl Shell {
                     s.dl_refresh();
                 })
             });
+        });
+    }
+
+    /// Téléchargement de jeu (SteamCMD) ou installation de mises à jour Windows en cours.
+    pub fn downloads_busy(&self) -> bool {
+        self.wu_busy() || self.dl.borrow().iter().any(|d| matches!(d.state, crate::scmd::DlState::Active | crate::scmd::DlState::Queued))
+    }
+
+    /// Échec de la dernière mise à jour silencieuse (journal laissé par l'installateur) : signalé une fois.
+    pub fn report_update_failure() {
+        let log = stores::base_dir().join("update-failed.log");
+        let Ok(why) = std::fs::read_to_string(&log) else { return };
+        let _ = std::fs::rename(&log, stores::base_dir().join("update-failed.seen.log"));
+        slint::Timer::single_shot(Duration::from_secs(5), move || {
+            with_shell(|s| s.push_notif("Hearth", &format!("{} ({})", tr("La dernière mise à jour a échoué"), why.trim())))
         });
     }
 

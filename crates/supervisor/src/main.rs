@@ -46,6 +46,9 @@ fn supervise() {
     let shell = exe_dir().join(SHELL_EXE);
     let event = create_console_event();
     let mut crashes: Vec<Instant> = Vec::new();
+    // Masquage resté actif d'une session précédente (superviseur tué par une mise à jour, plantage) :
+    // levé tout de suite, la console le remet en place pour elle seule.
+    hidhide_release();
     loop {
         apply_staged();
         // Après un plantage récent (dans la minute), on retente avec le rendu logiciel (au cas où le rendu

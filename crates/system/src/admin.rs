@@ -42,9 +42,30 @@ pub fn request(op: &str) -> Result<(), String> {
     request_for(op, 1800)
 }
 
+/// Comme `request`, sans attendre si l'assistant est déjà occupé (mises à jour Windows en cours, qui
+/// peuvent durer des heures) : pour les opérations dont on peut se passer (règle de pare-feu…).
+pub fn try_request(op: &str) -> Result<(), String> {
+    let Ok(guard) = LOCK.try_lock() else { return Err("assistant administrateur occupé".into()) };
+    run(op, 1800, guard)
+}
+
 /// Comme `request`, avec un délai d'attente donné (mises à jour Windows : plusieurs heures possibles).
 pub fn request_for(op: &str, secs: u64) -> Result<(), String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    run(op, secs, guard)
+}
+
+/// Message clair pour une erreur de l'assistant : « opération refusée » veut dire qu'il est d'une
+/// version antérieure (l'invite d'administrateur de sa mise à jour n'a pas été validée).
+pub fn explain(e: &str) -> String {
+    if e.contains("opération refusée") {
+        "assistant administrateur à mettre à jour (Réglages > Comptes)".into()
+    } else {
+        e.to_string()
+    }
+}
+
+fn run(op: &str, secs: u64, _guard: std::sync::MutexGuard<'_, ()>) -> Result<(), String> {
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(d.join("result.txt"));
@@ -58,7 +79,7 @@ pub fn request_for(op: &str, secs: u64) -> Result<(), String> {
         std::thread::sleep(Duration::from_secs(2));
         if let Ok(r) = std::fs::read_to_string(d.join("result.txt")) {
             let r = r.trim_start_matches('\u{feff}').trim().to_string();
-            return if r == "ok" { Ok(()) } else { Err(r.trim_start_matches("error: ").to_string()) };
+            return if r == "ok" { Ok(()) } else { Err(explain(r.trim_start_matches("error: "))) };
         }
     }
     Err("délai dépassé".into())
