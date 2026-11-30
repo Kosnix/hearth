@@ -842,7 +842,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // Témoin de rendu (chien de garde ci-dessous) ; avec HEARTH_PERF, délai entre l'ordre de navigation
     // et l'image suivante réellement rendue.
     let perf = std::env::var_os("HEARTH_PERF").is_some();
-    let _ = shell.ui.window().set_rendering_notifier(move |state, _| {
+    let notifier = shell.ui.window().set_rendering_notifier(move |state, _| {
         if let slint::RenderingState::AfterRendering = state {
             LAST_FRAME.store(unix_ms(), std::sync::atomic::Ordering::Relaxed);
             if perf {
@@ -855,20 +855,22 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    // Chien de garde : une image est demandée toutes les 5 s ; si trois demandes de suite restent sans
+    // Chien de garde : une image est demandée toutes les 5 s ; si six demandes de suite restent sans
     // image alors que la console est devant (rendu GPU figé, déjà vu avec femtovg), la console quitte
-    // avec le code 12 : le superviseur la relance en rendu logiciel.
+    // avec le code 12 : le superviseur la relance en rendu logiciel. Inactif en rendu logiciel (le repli
+    // lui-même, qui ne signale pas ses images : relances en boucle sinon) et tant qu'aucune image n'a
+    // été vue.
     let watchdog = slint::Timer::default();
-    {
+    if notifier.is_ok() && !std::env::var("HEARTH_BACKEND").is_ok_and(|b| b.contains("software")) {
         let s = shell.clone();
         let missed = Cell::new(0u8);
         let asked = Cell::new(0u64);
         watchdog.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || {
             let last = LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-            let visible = wm::find_window(MAIN_TITLE).is_some_and(|h| h == wm::foreground() && wm::is_visible(h));
-            if asked.get() != 0 && last < asked.get() && visible {
+            let visible = wm::find_window(MAIN_TITLE).is_some_and(|h| h == wm::foreground() && wm::is_visible(h)) && wm::input_desktop_is_default();
+            if asked.get() != 0 && last != 0 && last < asked.get() && visible {
                 missed.set(missed.get() + 1);
-                if missed.get() >= 3 {
+                if missed.get() >= 6 {
                     wm::cursor::restore();
                     std::process::exit(EXIT_FROZEN);
                 }
@@ -3388,7 +3390,12 @@ impl Shell {
         }
         let n = self.screen_changed.get() + 1;
         self.screen_changed.set(n);
-        if n >= 5 {
+        // Une seule relance de ce type par quart d'heure : un écran qui annonce des définitions
+        // changeantes ne doit pas faire relancer Hearth en boucle.
+        let mark = stores::base_dir().join("screen-restart.txt");
+        let recent = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| unix_ms().saturating_sub(t) < 15 * 60_000);
+        if n >= 5 && !recent {
+            let _ = std::fs::write(&mark, unix_ms().to_string());
             power_do(3);
         }
     }

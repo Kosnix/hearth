@@ -25,6 +25,8 @@ const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const SHELL_EXE: &str = "hearth-shell.exe";
 const MAX_CRASHES: usize = 5; // en CRASH_WINDOW, avant repli sur le bureau
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESTARTS: usize = 8; // en LOOP_WINDOW, toutes causes confondues
+const LOOP_WINDOW: Duration = Duration::from_secs(300);
 
 fn main() {
     match env::args().nth(1).as_deref() {
@@ -46,6 +48,7 @@ fn supervise() {
     let shell = exe_dir().join(SHELL_EXE);
     let event = create_console_event();
     let mut crashes: Vec<Instant> = Vec::new();
+    let mut restarts: Vec<Instant> = Vec::new();
     // Masquage resté actif d'une session précédente (superviseur tué par une mise à jour, plantage) :
     // levé tout de suite, la console le remet en place pour elle seule.
     hidhide_release();
@@ -68,6 +71,18 @@ fn supervise() {
                 None,
                 windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
+        }
+        // Garde-fou : relances répétées (plantages espacés ou relances demandées en boucle) → bureau.
+        restarts.retain(|t| t.elapsed() < LOOP_WINDOW);
+        if code != EXIT_DESKTOP && code != 0 {
+            restarts.push(Instant::now());
+            if restarts.len() >= MAX_RESTARTS {
+                log(&format!("relances en boucle (code {code}) : repli sur le bureau"));
+                restarts.clear();
+                crashes.clear();
+                desktop_until_console(event);
+                continue;
+            }
         }
         if code == 11 {
             log("changement de profil");

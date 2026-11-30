@@ -335,6 +335,19 @@ pub fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
+/// Le bureau qui reçoit les entrées est-il le bureau normal (pas l'écran sécurisé d'une invite
+/// administrateur, de Ctrl+Alt+Suppr ou du verrouillage, où notre rendu peut être suspendu) ?
+pub fn input_desktop_is_default() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(d) => {
+            let _ = unsafe { CloseDesktop(d) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// La fenêtre au premier plan appartient-elle à ce processus ?
 pub fn foreground_is_mine() -> bool {
     let mut pid = 0;
