@@ -94,6 +94,8 @@ struct ExtGame {
     tree: wm::ProcTree,
     /// Depuis quand la fenêtre suivie a disparu sans qu'aucune autre de l'arbre ne l'ait remplacée.
     lost: Option<std::time::Instant>,
+    /// Secondes de jeu déjà comptées (temps de jeu enregistré au fil de la partie, voir `playtime_tick`).
+    credited: u64,
 }
 
 /// Jeu en cours : `tile` est l'indice du jeu dans `Shell::games`.
@@ -103,6 +105,9 @@ struct Running {
     hands_off: bool, // anti-triche ou plein écran sans bordure désactivé
     closing: bool,
     started: std::time::Instant,
+    credited: u64,
+    /// Valeurs d'origine des fichiers de configuration modifiés au lancement (remises à la fin).
+    ini_undo: wm::compat::IniUndo,
 }
 
 struct Shell {
@@ -189,6 +194,10 @@ struct Shell {
     dl_acts: RefCell<Vec<scmd::RowAct>>,
     steam_live: RefCell<Vec<(String, String, u64, u64)>>,
     dl_tick_n: Cell<u32>,
+    play_tick_n: Cell<u32>,
+    /// Client de boutique installé à la demande d'un jeu : (boutique, jeu) à installer ensuite.
+    client_then: RefCell<Option<(String, String)>>,
+    ext_refresh_n: Cell<u32>,
     /// Jeux Steam dont la taille est en cours de lecture (avant le menu « Où installer ? »).
     steam_sizing: RefCell<std::collections::HashSet<String>>,
     wu: RefCell<winupd::Wu>,
@@ -259,7 +268,9 @@ struct Shell {
     /// Processus présents au lancement de chaque jeu (par tuile) : voir leftovers.
     launch_pids: RefCell<std::collections::HashMap<usize, std::collections::HashSet<u32>>>,
     /// Jeux finis pendant qu'un autre tournait encore : processus présents à leur lancement.
-    ended_pids: RefCell<Vec<std::collections::HashSet<u32>>>,
+    ended_pids: RefCell<Vec<(std::collections::HashSet<u32>, Option<std::collections::HashSet<u32>>)>>,
+    /// Processus présents quand la fenêtre du jeu a été repérée (voir `launch_found`).
+    launch_seen: RefCell<std::collections::HashMap<usize, std::collections::HashSet<u32>>>,
     /// Glissement des jaquettes quand l'ordre change : décalages de départ, début, minuterie.
     slide_init: RefCell<Vec<f32>>,
     slide_t0: Cell<Option<std::time::Instant>>,
@@ -412,6 +423,9 @@ fn main() -> Result<(), slint::PlatformError> {
         dl_acts: RefCell::new(vec![]),
         steam_live: RefCell::new(vec![]),
         dl_tick_n: Cell::new(0),
+        play_tick_n: Cell::new(0),
+        client_then: RefCell::new(None),
+        ext_refresh_n: Cell::new(0),
         steam_sizing: RefCell::new(Default::default()),
         wu: RefCell::new(Default::default()),
         hearth_update: RefCell::new(None),
@@ -465,6 +479,7 @@ fn main() -> Result<(), slint::PlatformError> {
         shift_prev: Cell::new(None),
         launch_pids: RefCell::new(Default::default()),
         ended_pids: RefCell::new(vec![]),
+        launch_seen: RefCell::new(Default::default()),
         slide_init: RefCell::new(vec![]),
         slide_t0: Cell::new(None),
         slide_timer: slint::Timer::default(),
@@ -598,17 +613,14 @@ fn main() -> Result<(), slint::PlatformError> {
     shell.ui.on_qr_cancel(move || s.login_cancel());
     let s = shell.clone();
     shell.ui.on_power(move |a| s.power_ask(a));
-    shell.ui.on_desktop(|| {
-        wm::cursor::restore();
-        std::process::exit(EXIT_DESKTOP)
-    });
+    shell.ui.on_desktop(|| with_shell(|s| s.desktop_ask()));
     // Alt+F4 / fermeture de la console : bureau Windows plutôt qu'un écran noir pendant la relance.
     shell.ui.window().on_close_requested(|| {
         if wm::ctrl_down() {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
-        wm::cursor::restore();
-        std::process::exit(EXIT_DESKTOP)
+        with_shell(|s| s.desktop_ask());
+        slint::CloseRequestResponse::KeepWindowShown
     });
     let s = shell.clone();
     shell.ui.on_search_open(move || s.search_open());
@@ -730,10 +742,10 @@ fn main() -> Result<(), slint::PlatformError> {
     // Pilote de manette Xbox virtuelle (ViGEmBus) : installé automatiquement s'il manque (un seul essai).
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
     // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée. Version 6 : pilotes, pas de redémarrage automatique en session, localisation (Wi-Fi).
-    let marker = stores::base_dir().join("helper-v6.done");
+    let marker = stores::base_dir().join("helper-v7.done");
     // Invite refusée ou restée sans réponse (personne devant l'écran) : nouvel essai au plus une fois par jour,
     // avec une notification qui dit quoi faire (le marqueur n'est posé qu'après réussite).
-    let tried = stores::base_dir().join("helper-v6.tried");
+    let tried = stores::base_dir().join("helper-v7.tried");
     let recent = std::fs::metadata(&tried).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(24 * 3600));
     if !marker.exists() && !recent && oobe::is_done() {
         let _ = std::fs::write(&tried, "1");
@@ -765,7 +777,7 @@ fn main() -> Result<(), slint::PlatformError> {
         std::thread::spawn(move || {
             // Laisse le temps à une mise à jour de l'assistant lancée ci-dessus de se terminer.
             std::thread::sleep(Duration::from_secs(90));
-            if stores::base_dir().join("helper-v6.done").exists() && system::admin::try_request("noautoreboot").is_ok() {
+            if stores::base_dir().join("helper-v7.done").exists() && system::admin::try_request("noautoreboot").is_ok() {
                 let _ = std::fs::write(&noreboot, "1");
             }
         });
@@ -973,7 +985,7 @@ impl Shell {
         let exe_path = g.exe_override.clone().filter(|p| Path::new(p).exists()).unwrap_or_else(|| g.exe.clone());
         let exe = Path::new(&exe_path);
         let compat = wm::compat::lookup(exe);
-        compat.apply_ini();
+        let ini_undo = compat.apply_ini();
         // Arguments : ceux du jeu (boutique, games.json), de la base de compatibilité, puis ceux de l'utilisateur.
         let mut args: Vec<String> = g.args.iter().chain(&compat.args).cloned().collect();
         args.extend(split_args(&g.user_args));
@@ -1011,7 +1023,7 @@ impl Shell {
         match wm::Session::launch(exe, &args, script_dir.as_deref()) {
             Ok(session) => {
                 let hands_off = g.anticheat || compat.anticheat || !compat.borderless;
-                self.running.borrow_mut().push(Running { tile: i, session, hands_off, closing: false, started: std::time::Instant::now() });
+                self.running.borrow_mut().push(Running { tile: i, session, hands_off, closing: false, started: std::time::Instant::now(), credited: 0, ini_undo });
                 if i18n::sfx() {
                     system::sfx::play(system::sfx::Sfx::Launch);
                 }
@@ -1033,7 +1045,8 @@ impl Shell {
     /// Veille / redémarrer / éteindre (panneau Alimentation) : confirmation seulement si un
     /// téléchargement ou un jeu est en cours (il serait interrompu).
     fn power_ask(&self, a: i32) {
-        let dl = self.dl.borrow().iter().any(|d| matches!(d.state, scmd::DlState::Active | scmd::DlState::Queued)) || self.hearth_dl.borrow().is_some() || self.wu_busy();
+        // Téléchargements de Hearth, et ceux que Steam fait de lui-même (mises à jour de jeux).
+        let dl = self.dl.borrow().iter().any(|d| matches!(d.state, scmd::DlState::Active | scmd::DlState::Queued)) || self.hearth_dl.borrow().is_some() || self.wu_busy() || stores::steamclient::busy() || !self.steam_live.borrow().is_empty();
         let game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some();
         // Redémarrer/éteindre ferment les applications d'office : prévenir si une fenêtre d'une autre
         // application est ouverte (travail non enregistré), clients de boutique et Hearth exceptés.
@@ -1061,6 +1074,20 @@ impl Shell {
             _ => "Éteindre quand même",
         });
         self.menu_show(format!("{what}."), vec![(label, menus::Act::Power(a)), (tr("Annuler"), menus::Act::Cancel)]);
+    }
+
+    /// Bureau Windows (bouton, Alt+F4) : la console quitte. Pendant un téléchargement ou un jeu, leur
+    /// suivi serait perdu : confirmation d'abord.
+    fn desktop_ask(&self) {
+        let dl = self.downloads_busy() || self.hearth_dl.borrow().is_some() || stores::steamclient::busy();
+        let game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some();
+        if !dl && !game {
+            wm::cursor::restore();
+            std::process::exit(EXIT_DESKTOP);
+        }
+        let what = tr(if dl { "Un téléchargement est en cours" } else { "Un jeu est en cours" });
+        self.menu_show(format!("{what}."), vec![(tr("Aller au bureau quand même"), menus::Act::Desktop), (tr("Annuler"), menus::Act::Cancel)]);
+        self.ui.set_msel(1);
     }
 
     /// Lanceur ou Steam prêt (préparation en arrière-plan) : relance le jeu, retrouvé par son identifiant
@@ -1469,7 +1496,7 @@ impl Shell {
                     let r = system::admin::setup();
                     if r.is_ok() {
                         // L'assistant vient d'être (ré)installé à la version courante.
-                        let _ = std::fs::write(stores::base_dir().join("helper-v6.done"), "1");
+                        let _ = std::fs::write(stores::base_dir().join("helper-v7.done"), "1");
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         with_shell(|s| {
@@ -2119,12 +2146,24 @@ impl Shell {
             input::set_mouse_active(false);
             self.pad_sync();
         }
-        let ended: Vec<(usize, u64)> = {
+        self.playtime_tick();
+        let done: Vec<Running> = {
             let mut running = self.running.borrow_mut();
-            let ended: Vec<(usize, u64)> = running.iter().filter(|r| !r.session.alive()).map(|r| (r.tile, r.started.elapsed().as_secs())).collect();
-            running.retain(|r| r.session.alive());
-            ended
+            let mut done = vec![];
+            let mut i = 0;
+            while i < running.len() {
+                if running[i].session.alive() {
+                    i += 1;
+                } else {
+                    done.push(running.remove(i));
+                }
+            }
+            done
         };
+        let ended: Vec<(usize, u64)> = done.iter().map(|r| (r.tile, r.started.elapsed().as_secs().saturating_sub(r.credited))).collect();
+        for r in &done {
+            wm::compat::restore_ini(&r.ini_undo);
+        }
         for &(tile, secs) in &ended {
             if let Some(g) = self.games.borrow().get(tile) {
                 playtime::record(&playtime_key(g), secs);
@@ -2172,7 +2211,10 @@ impl Shell {
         // explorer.exe (bureau) : ce que Windows remet au premier plan par défaut quand un jeu plein
         // écran se ferme, pas une vraie appli ouverte par l'utilisateur — sinon la manette (et le
         // clavier) resterait muette indéfiniment après la fermeture d'un jeu.
-        if tracked || wm::foreground_game(&["explorer.exe"]).is_some() {
+        // Petite fenêtre avec barre de titre ou rattachée à une autre (connexion Steam, dialogue d'un
+        // lanceur, invite de Windows) : l'utilisateur s'en sert, elle garde le premier plan.
+        let dialog = !fg.0.is_null() && wm::is_dialog_like(fg) && wm::exe_name(fg) != "explorer.exe";
+        if tracked || dialog || wm::foreground_game(&["explorer.exe"]).is_some() {
             return;
         }
         if let Some(m) = wm::find_window(MAIN_TITLE) {
@@ -3382,7 +3424,8 @@ impl Shell {
             self.screen_changed.set(0);
             return;
         }
-        let busy = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some() || self.bigpic_active() || self.splash_tile.get().is_some() || self.downloads_busy() || self.hearth_dl.borrow().is_some();
+        // Définition en cours de confirmation (Réglages > Écran) : relancer perdrait le retour automatique.
+        let busy = self.settings.confirming() || !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some() || self.bigpic_active() || self.splash_tile.get().is_some() || self.downloads_busy() || self.hearth_dl.borrow().is_some();
         if busy || !wm::foreground_is_mine() {
             self.screen_changed.set(0);
             return;
@@ -3684,6 +3727,29 @@ fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
 }
 
 impl Shell {
+    /// Temps de jeu enregistré toutes les minutes pendant la partie : un redémarrage de Hearth en cours de
+    /// partie (mise à jour, plantage) n'en fait perdre qu'une minute au plus.
+    fn playtime_tick(&self) {
+        let n = self.play_tick_n.get().wrapping_add(1);
+        self.play_tick_n.set(n);
+        if n % 60 != 0 {
+            return;
+        }
+        let games = self.games.borrow();
+        for r in self.running.borrow_mut().iter_mut() {
+            if let Some(g) = games.get(r.tile) {
+                playtime::record(&playtime_key(g), 60);
+                r.credited += 60;
+            }
+        }
+        if let Some(e) = self.ext_game.borrow_mut().as_mut() {
+            if let Some(g) = games.get(e.tile) {
+                playtime::record(&playtime_key(g), 60);
+                e.credited += 60;
+            }
+        }
+    }
+
     /// Jeux lancés par un client de boutique : retrouve leur fenêtre au premier plan après le lancement, et détecte leur fin.
     fn track_ext_game(&self) {
         if let Some((tile, t0)) = self.ext_pending.get() {
@@ -3694,9 +3760,12 @@ impl Shell {
             if t0.elapsed() > Duration::from_secs(600) {
                 self.ext_pending.set(None);
                 self.close_leftovers(tile);
-            } else if let Some(h) = wm::foreground_game(&skip) {
+            // Seulement une fenêtre d'un processus apparu depuis le lancement : un navigateur, Discord…
+            // déjà ouverts et passant devant ne sont pas pris pour le jeu.
+            } else if let Some(h) = wm::foreground_game(&skip).filter(|&h| self.launch_pids.borrow().get(&tile).is_none_or(|b| !b.contains(&wm::window_pid(h)))) {
+                self.launch_found(tile);
                 let tree = wm::ProcTree::new(wm::window_pid(h));
-                *self.ext_game.borrow_mut() = Some(ExtGame { tile, hwnd: h, started: std::time::Instant::now(), closing: false, tree, lost: None });
+                *self.ext_game.borrow_mut() = Some(ExtGame { tile, hwnd: h, started: std::time::Instant::now(), closing: false, tree, lost: None, credited: 0 });
                 self.ext_pending.set(None);
                 self.rebuild();
             }
@@ -3709,17 +3778,27 @@ impl Shell {
             match ext.as_mut() {
                 None => None,
                 Some(e) => {
-                    let snap = e.tree.refresh();
-                    if wm::is_alive(e.hwnd) {
+                    // Fenêtre toujours là : l'arbre des processus n'est relu que toutes les 5 s (un
+                    // instantané de tous les processus, chaque seconde, pendant toute la partie sinon).
+                    let n = self.ext_refresh_n.get().wrapping_add(1);
+                    self.ext_refresh_n.set(n);
+                    if wm::is_alive(e.hwnd) && n % 5 != 0 {
                         e.lost = None;
                         None
-                    } else if let Some(h) = wm::main_windows().into_iter().find(|&h| e.tree.contains(wm::window_pid(h), &snap)) {
-                        e.hwnd = h;
+                    } else if wm::is_alive(e.hwnd) {
+                        e.tree.refresh();
                         e.lost = None;
                         None
                     } else {
-                        let since = *e.lost.get_or_insert_with(std::time::Instant::now);
-                        (!e.tree.alive(&snap) || since.elapsed() > Duration::from_secs(90)).then(|| (e.tile, e.started.elapsed().as_secs()))
+                        let snap = e.tree.refresh();
+                        if let Some(h) = wm::main_windows().into_iter().find(|&h| e.tree.contains(wm::window_pid(h), &snap)) {
+                            e.hwnd = h;
+                            e.lost = None;
+                            None
+                        } else {
+                            let since = *e.lost.get_or_insert_with(std::time::Instant::now);
+                            (!e.tree.alive(&snap) || since.elapsed() > Duration::from_secs(90)).then(|| (e.tile, e.started.elapsed().as_secs().saturating_sub(e.credited)))
+                        }
                     }
                 }
             }
@@ -3826,13 +3905,22 @@ fn cleanup_obsolete_prefs() {
 
 pub(crate) fn power_do(a: i32) {
     match a {
-        0 => unsafe {
-            let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
-        },
-        1 | 2 => {
-            if !system::power::shutdown(a == 1) {
-                drop(Command::new("shutdown").args([if a == 1 { "/r" } else { "/s" }, "/f", "/t", "0"]).spawn());
+        0 => {
+            if !system::power::sleep() {
+                with_shell(|s| s.push_notif(&tr("Mise en veille"), &tr("Non disponible sur ce PC")));
             }
+        }
+        1 | 2 => {
+            // Steam fermé proprement d'abord : l'arrêt forcé des applications couperait sinon la
+            // synchronisation des sauvegardes d'une partie qui vient de finir.
+            std::thread::spawn(move || {
+                if wm::process_running("steam.exe") {
+                    stores::steam_client_shutdown();
+                }
+                if !system::power::shutdown(a == 1) {
+                    drop(Command::new("shutdown").args([if a == 1 { "/r" } else { "/s" }, "/f", "/t", "0"]).spawn());
+                }
+            });
         }
         // Veille prolongée : activée d'abord par l'assistant administrateur si Windows l'a désactivée.
         4 => {

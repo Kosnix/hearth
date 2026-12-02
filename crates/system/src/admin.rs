@@ -22,7 +22,13 @@ pub fn enabled() -> bool {
 /// Demande l'autorisation une fois (invite UAC de Windows) et attend la fin de la configuration.
 pub fn setup() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("hearth.exe");
-    let ps = format!("try {{ $p = Start-Process -FilePath '{}' -ArgumentList 'setup-admin' -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}", exe.display());
+    // Compte et dossier de l'utilisateur transmis : l'invite peut être validée avec un autre compte (administrateur).
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let data = dir().parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let ps = format!(
+        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList 'setup-admin','\"{user}\"','\"{data}\"' -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        exe.display()
+    );
     let st = Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]).creation_flags(NO_WINDOW).status().map_err(|e| e.to_string())?;
     if st.success() && enabled() {
         Ok(())
@@ -46,6 +52,9 @@ pub fn request(op: &str) -> Result<(), String> {
 /// peuvent durer des heures) : pour les opérations dont on peut se passer (règle de pare-feu…).
 pub fn try_request(op: &str) -> Result<(), String> {
     let Ok(guard) = LOCK.try_lock() else { return Err("assistant administrateur occupé".into()) };
+    if task_running() {
+        return Err("assistant administrateur occupé".into());
+    }
     run(op, 1800, guard)
 }
 
@@ -65,7 +74,51 @@ pub fn explain(e: &str) -> String {
     }
 }
 
+/// La tâche de l'assistant est-elle en cours (installation de mises à jour Windows lancée par une
+/// autre demande, ou par une console précédente) ? Une nouvelle demande serait alors ignorée.
+fn task_running() -> bool {
+    Command::new("powershell")
+        .args(["-NoProfile", "-Command", &format!("(Get-ScheduledTask -TaskName {TASK} -ErrorAction SilentlyContinue).State")])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "Running")
+}
+
+/// Verrou partagé avec le superviseur (autre processus) : `request.txt` est un fichier unique.
+struct CrossLock(windows::Win32::Foundation::HANDLE);
+impl CrossLock {
+    fn take(wait_ms: u32) -> Option<Self> {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let m = unsafe { CreateMutexW(None, false, windows::core::w!(r"Local\HearthElevatedLock")) }.ok()?;
+        let w = unsafe { WaitForSingleObject(m, wait_ms) };
+        if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+            Some(CrossLock(m))
+        } else {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(m) };
+            None
+        }
+    }
+}
+impl Drop for CrossLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 fn run(op: &str, secs: u64, _guard: std::sync::MutexGuard<'_, ()>) -> Result<(), String> {
+    let _cross = CrossLock::take(60_000).ok_or("assistant administrateur occupé")?;
+    // Assistant déjà au travail (lancé par une console précédente) : attendre qu'il ait fini.
+    let t0 = Instant::now();
+    while task_running() {
+        if t0.elapsed() > Duration::from_secs(secs) {
+            return Err("assistant administrateur occupé".into());
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(d.join("result.txt"));

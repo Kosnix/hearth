@@ -232,9 +232,27 @@ pub mod power {
         Some(u32::from_str_radix(v.trim(), 16).ok()? / 60)
     }
 
+    /// Sur secteur et sur batterie (un portable débranché suit le même réglage).
     pub fn set_timeout(sleep: bool, minutes: u32) {
-        let kind = if sleep { "standby-timeout-ac" } else { "monitor-timeout-ac" };
-        command_output(&format!("powercfg /change {kind} {minutes}"));
+        let kind = if sleep { "standby-timeout" } else { "monitor-timeout" };
+        command_output(&format!("powercfg /change {kind}-ac {minutes} & powercfg /change {kind}-dc {minutes}"));
+    }
+
+    /// Mise en veille. Les PC à veille moderne (S0, sans S3) refusent `SetSuspendState` : l'écran est
+    /// alors éteint, ce qui les fait entrer dans leur veille. Faux si rien n'a pu être fait.
+    pub fn sleep() -> bool {
+        use windows::Win32::System::Power::{GetPwrCapabilities, SetSuspendState, SYSTEM_POWER_CAPABILITIES};
+        let mut c = SYSTEM_POWER_CAPABILITIES::default();
+        let s3 = unsafe { GetPwrCapabilities(&mut c) } && c.SystemS3;
+        if s3 && unsafe { SetSuspendState(false, false, false) } {
+            return true;
+        }
+        if c.AoAc || !s3 {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND};
+            return unsafe { PostMessageW(Some(HWND_BROADCAST), WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2)) }.is_ok();
+        }
+        false
     }
 
     /// Redémarre (`restart`) ou éteint le PC tout de suite, sans délai ni avertissement de Windows et sans
@@ -318,7 +336,8 @@ pub mod install {
         }
         match crate::admin::request(&format!("winget {id}")) {
             // Assistant d'une ancienne version (liste d'opérations plus courte) : réinstallé une fois, puis nouvel essai.
-            Err(e) if e.contains("refusée") => {
+            // (message déjà reformulé par `admin::explain`).
+            Err(e) if e.contains("refusée") || e.contains("à mettre à jour") => {
                 crate::admin::setup()?;
                 crate::admin::request(&format!("winget {id}"))
             }

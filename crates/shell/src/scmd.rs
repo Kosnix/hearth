@@ -65,7 +65,8 @@ impl Shell {
     pub fn steam_install(&self, game_id: &str) {
         let Some(appid) = appid_of(game_id).map(String::from) else { return };
         if !steamclient::available() {
-            // Comme pour les autres boutiques : le client s'installe tout seul (winget).
+            // Comme pour les autres boutiques : le client s'installe tout seul (winget), puis le jeu.
+            *self.client_then.borrow_mut() = Some(("Steam".into(), game_id.to_string()));
             self.account_install_client("Steam".into());
             return;
         }
@@ -76,7 +77,9 @@ impl Shell {
         }
         self.steam_account_check();
         // Taille du jeu (SteamCMD anonyme, sans compte, quelques secondes), puis choix de la bibliothèque.
-        self.push_notif(&self.name_of(&appid), &tr("Calcul de la place nécessaire…"));
+        // Tout premier usage : SteamCMD est d'abord téléchargé et mis à jour (une minute ou deux).
+        let first = !steamcmd::dir().join("steamcmd.exe").exists();
+        self.push_notif(&self.name_of(&appid), &tr(if first { "Préparation (première fois, une à deux minutes)…" } else { "Calcul de la place nécessaire…" }));
         let id = game_id.to_string();
         std::thread::spawn(move || {
             let size = steamcmd::app_size(&appid);
@@ -152,7 +155,9 @@ impl Shell {
 
     /// Un jeu Steam est-il ouvert (Big Picture compris) ? Relancer Steam le fermerait.
     pub fn steam_busy(&self) -> bool {
-        self.bigpic_active() || self.ext_game.borrow().as_ref().is_some_and(|e| self.games.borrow().get(e.tile).is_some_and(|g| g.store == "Steam"))
+        // Fenêtre de Steam au premier plan : l'utilisateur s'en sert (version bureau, connexion…).
+        let steam_fg = matches!(wm::exe_name(wm::foreground()).as_str(), "steam.exe" | "steamwebhelper.exe");
+        steam_fg || self.bigpic_active() || self.ext_game.borrow().as_ref().is_some_and(|e| self.games.borrow().get(e.tile).is_some_and(|g| g.store == "Steam"))
             || self.running.borrow().iter().any(|r| self.games.borrow().get(r.tile).is_some_and(|g| g.store == "Steam"))
     }
 
@@ -173,9 +178,10 @@ impl Shell {
         let (next, name, lib) = next;
         let pid = self.dl_pid.clone();
         if let Some(app) = next.strip_prefix("epic:").map(String::from) {
+            let base = lib.map(|(p, _)| p);
             std::thread::spawn(move || {
                 let id = next.clone();
-                let r = stores::epiccmd::install(&app, &pid, move |pct, speed, eta| {
+                let r = stores::epiccmd::install(&app, base.as_deref(), &pid, move |pct, speed, eta| {
                     let id = id.clone();
                     let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.dl_progress_epic(&id, pct, speed, eta)));
                 });
@@ -294,8 +300,60 @@ impl Shell {
             self.push_notif(&tr("Téléchargements"), &tr("Déjà dans la file"));
             return;
         }
+        // Taille du jeu (Epic), puis choix du disque : Hearth y range ses jeux Epic.
+        if !self.steam_sizing.borrow_mut().insert(key.clone()) {
+            return;
+        }
+        self.push_notif(&title, &tr("Calcul de la place nécessaire…"));
+        std::thread::spawn(move || {
+            let size = stores::epiccmd::size(&app);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_shell(|s| {
+                    s.steam_sizing.borrow_mut().remove(&key);
+                    s.epic_pick_drive(&key, &title, size);
+                })
+            });
+        });
+    }
+
+    /// Disque des jeux Epic : celui de Hearth (C:) ou un dossier `X:\Hearth\Epic` sur un autre disque.
+    fn epic_pick_drive(&self, key: &str, title: &str, size: Option<u64>) {
+        let disks: Vec<system::storage::Drive> = system::storage::drives().into_iter().filter(|d| !d.removable).collect();
+        let home = stores::epiccmd::dir().to_string_lossy().chars().take(3).collect::<String>().to_uppercase();
+        let fits = |free: u64| size.is_none_or(|n| free > n + n / 20 + 1_000_000_000);
+        let go = |b: u64| format!("{:.1} Go", b as f64 / 1e9).replace('.', i18n::decimal_sep());
+        let need = size.map(|n| format!(" ({} {})", tr("environ"), go(n))).unwrap_or_default();
+        if disks.len() <= 1 {
+            if let Some(d) = disks.first().filter(|d| !fits(d.free)) {
+                self.push_notif(title, &format!("{}{need} : {} {}", tr("Espace disque insuffisant"), go(d.free), tr("libres")));
+                return;
+            }
+            self.epic_queue(key, title, None);
+            return;
+        }
+        let mut items: Vec<(String, crate::menus::Act)> = disks
+            .iter()
+            .map(|d| {
+                let mut label = format!("{} — {} {}", d.name.trim_end_matches('\\'), go(d.free), tr("libres"));
+                if !fits(d.free) {
+                    label = format!("{label} ({})", tr("place insuffisante"));
+                }
+                let base = (!d.name.eq_ignore_ascii_case(&home)).then(|| stores::epiccmd::games_dir_on(&d.name).to_string_lossy().into_owned());
+                (label, crate::menus::Act::EpicOn(key.to_string(), title.to_string(), base, fits(d.free)))
+            })
+            .collect();
+        items.push((tr("Annuler"), crate::menus::Act::Cancel));
+        self.menu_show(format!("{}{need}", tr("Où installer ?")), items);
+    }
+
+    pub fn epic_queue(&self, key: &str, title: &str, base: Option<String>) {
+        if self.dl.borrow().iter().any(|d| d.appid == key && matches!(d.state, DlState::Queued | DlState::Active)) {
+            self.push_notif(&tr("Téléchargements"), &tr("Déjà dans la file"));
+            return;
+        }
         self.dl.borrow_mut().retain(|d| d.appid != key);
-        self.dl.borrow_mut().push(Dl { appid: key, name: title.clone(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued, lib: None });
+        let lib = base.map(|b| (std::path::PathBuf::from(b), false));
+        self.dl.borrow_mut().push(Dl { appid: key.to_string(), name: title.to_string(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued, lib });
         self.push_notif(&tr("Téléchargements"), &format!("{title} : {}", tr("ajouté à la file")));
         self.dl_next();
         self.dl_refresh();
@@ -346,7 +404,7 @@ impl Shell {
             }
             match &r {
                 Ok(()) => self.push_notif(&tr("Téléchargements"), &format!("{name} : {}", tr("installé"))),
-                Err(e) => self.push_notif(&tr("Téléchargements"), &format!("{name} : {} ({e})", tr("échec"))),
+                Err(e) => self.push_notif(&tr("Téléchargements"), &format!("{name} : {} ({})", tr("échec"), tr(e))),
             }
         }
         if r.is_ok() {
@@ -442,7 +500,7 @@ impl Shell {
         }
         for d in dl.iter().filter(|d| matches!(d.state, DlState::Done | DlState::Failed(_))) {
             let status = match &d.state {
-                DlState::Failed(e) => format!("{} : {e}", tr("échec")),
+                DlState::Failed(e) => format!("{} : {}", tr("échec"), tr(e)),
                 _ => tr("Terminé"),
             };
             let kind = if matches!(d.state, DlState::Failed(_)) { 4 } else { 2 };

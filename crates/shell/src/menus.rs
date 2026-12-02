@@ -20,6 +20,12 @@ pub enum Act {
     Install(String),
     /// Jeu Steam, disque choisi (`None` : celui de Hearth), place suffisante.
     InstallOn(String, String, bool, bool),
+    /// Jeu Epic (clé de téléchargement, titre) : dossier des jeux choisi (`None` : celui de Hearth), place suffisante.
+    EpicOn(String, String, Option<String>, bool),
+    /// Suppression d'un profil, confirmée.
+    ConfirmDeleteProfile(usize),
+    /// Passage au bureau Windows, confirmé.
+    Desktop,
     Rename(String),
     Args(String),
     SteamOptions(String),
@@ -145,6 +151,22 @@ impl Shell {
                     self.install_owned(&g);
                 }
             }
+            Act::EpicOn(key, title, base, fits) => {
+                self.ui.set_zone(back);
+                if fits {
+                    self.epic_queue(&key, &title, base);
+                } else {
+                    self.push_notif(&title, &tr("Espace disque insuffisant : choisissez un autre disque ou libérez de la place"));
+                }
+            }
+            Act::ConfirmDeleteProfile(i) => {
+                self.ui.set_zone(back);
+                self.profile_delete(i);
+            }
+            Act::Desktop => {
+                wm::cursor::restore();
+                std::process::exit(crate::EXIT_DESKTOP)
+            }
             Act::InstallOn(id, lib, new, fits) => {
                 self.ui.set_zone(back);
                 self.steam_install_on(&id, lib, new, fits);
@@ -209,8 +231,13 @@ impl Shell {
             Act::ProfileRename(id) => self.profile_rename_open(&id),
             Act::ProfileAvatar(id) => self.profile_avatar_open(&id),
             Act::DeleteProfile(i) => {
-                self.ui.set_zone(back);
-                self.profile_delete(i);
+                // Toutes les données du profil disparaissent : confirmation d'abord.
+                let name = crate::profiles::load().profiles.get(i).map(|p| p.name.clone()).unwrap_or_default();
+                self.menu_show(
+                    format!("{} {name} ?", tr("Supprimer le profil")),
+                    vec![(tr("Supprimer (temps de jeu, comptes et réglages du profil)"), Act::ConfirmDeleteProfile(i)), (tr("Annuler"), Act::Cancel)],
+                );
+                self.ui.set_msel(1);
             }
             Act::ConnectStore(i) => {
                 self.ui.set_zone(back);

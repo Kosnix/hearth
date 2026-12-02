@@ -37,23 +37,52 @@ pub fn lookup(exe: &Path) -> Compat {
     let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let db: HashMap<String, Compat> = serde_json::from_str(include_str!("../compat.json")).unwrap_or_default();
     let mut c = db.into_iter().find(|(k, _)| k.to_lowercase() == name).map(|(_, v)| v).unwrap_or_default();
-    if let Some(dir) = exe.parent() {
-        if ANTICHEAT_DIRS.iter().any(|d| dir.join(d).is_dir()) {
+    // Dossier de l'exécutable et ses deux parents (jeux rangés dans `Binaries\Win64`…) : dossiers et
+    // fichiers caractéristiques des anti-triches courants.
+    for dir in exe.ancestors().skip(1).take(3) {
+        if ANTICHEAT_DIRS.iter().any(|d| dir.join(d).is_dir()) || ANTICHEAT_FILES.iter().any(|f| dir.join(f).is_file()) {
             c.anticheat = true;
         }
     }
     c
 }
 
+const ANTICHEAT_FILES: [&str; 6] = ["start_protected_game.exe", "EasyAntiCheat_EOS_Setup.exe", "BEService.exe", "BEService_x64.exe", "vgc.exe", "PnkBstrA.exe"];
+
+/// Valeur d'origine d'une clé modifiée avant le lancement : (fichier, clé, valeur), remise à la fin du jeu.
+pub type IniUndo = Vec<(String, String, String)>;
+
 impl Compat {
-    pub fn apply_ini(&self) {
+    /// Modifie les fichiers de configuration du jeu ; renvoie de quoi remettre les valeurs d'origine
+    /// (`restore_ini`) à la fin de la partie (le jeu redevient comme avant hors de Hearth).
+    pub fn apply_ini(&self) -> IniUndo {
+        let mut undo = vec![];
         for e in &self.ini {
             let path = expand_env(&e.file);
             if let Ok(text) = std::fs::read_to_string(&path) {
-                let _ = std::fs::write(&path, set_key(&text, &e.key, &e.value));
+                if let Some(old) = get_key(&text, &e.key).filter(|v| *v != e.value) {
+                    if std::fs::write(&path, set_key(&text, &e.key, &e.value)).is_ok() {
+                        undo.push((path, e.key.clone(), old));
+                    }
+                }
             }
         }
+        undo
     }
+}
+
+/// Remet les valeurs d'origine (sans toucher aux autres réglages changés pendant la partie).
+pub fn restore_ini(undo: &IniUndo) {
+    for (path, key, old) in undo {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let _ = std::fs::write(path, set_key(&text, key, old));
+        }
+    }
+}
+
+fn get_key(text: &str, key: &str) -> Option<String> {
+    let key_l = key.to_lowercase();
+    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim().trim_start_matches('\u{feff}').to_lowercase() == key_l).map(|(_, v)| v.trim().to_string()))
 }
 
 fn set_key(text: &str, key: &str, value: &str) -> String {
@@ -61,7 +90,8 @@ fn set_key(text: &str, key: &str, value: &str) -> String {
     let mut out: Vec<String> = text
         .lines()
         .map(|l| match l.split_once('=') {
-            Some((k, _)) if k.trim().to_lowercase() == key_l => format!("{}={value}", k.trim_end()),
+            // (BOM éventuel en tête de la première ligne : conservé, ignoré pour la comparaison)
+            Some((k, _)) if k.trim().trim_start_matches('\u{feff}').to_lowercase() == key_l => format!("{}={value}", k.trim_end()),
             _ => l.to_string(),
         })
         .collect();

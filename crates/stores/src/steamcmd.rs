@@ -59,6 +59,13 @@ pub fn ensure() -> Result<(), String> {
         if !st.success() || !exe().exists() {
             return Err("décompression de SteamCMD impossible".into());
         }
+        // Signature numérique de Valve vérifiée avant le premier lancement (fichier altéré en route : refusé).
+        let check = format!("$s = Get-AuthenticodeSignature -LiteralPath '{}'; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*Valve*') {{ exit 0 }} else {{ exit 1 }}", exe().display());
+        let signed = Command::new("powershell").args(["-NoProfile", "-Command", &check]).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+        if !signed {
+            let _ = std::fs::remove_file(exe());
+            return Err("SteamCMD : signature de Valve invalide".into());
+        }
     }
     // Premier lancement : SteamCMD se met à jour tout seul (code de sortie variable, sans importance).
     let _ = run(&["+quit"]);

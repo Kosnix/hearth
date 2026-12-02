@@ -147,7 +147,10 @@ impl Shell {
         self.dl_refresh();
         self.hearth_dl_timer.start(slint::TimerMode::Repeated, Duration::from_millis(200), || with_shell(|s| s.dl_refresh()));
         std::thread::spawn(move || {
-            let path = std::env::temp_dir().join("Hearth-Setup-update.exe");
+            // Dossier de Hearth (pas le dossier temporaire partagé), empreinte revérifiée sur le fichier
+            // écrit juste avant de le lancer.
+            let _ = std::fs::create_dir_all(stores::base_dir().join("update"));
+            let path = stores::base_dir().join("update").join("Hearth-Setup.exe");
             let c2 = counters.clone();
             let bytes = stores::download_with_progress(&url, move |done, total| {
                 c2.0.store(done, Ordering::Relaxed);
@@ -156,6 +159,7 @@ impl Shell {
             // Fichier altéré ou incomplet : refusé si son empreinte ne correspond pas à celle publiée.
             let intact = |b: &[u8]| digest.as_ref().is_none_or(|d| stores::sha256_hex(b).as_ref() == Some(d));
             let ok = bytes.is_some_and(|b| b.len() > 1_000_000 && b.starts_with(b"MZ") && intact(&b) && std::fs::write(&path, b).is_ok());
+            let ok = ok && std::fs::read(&path).is_ok_and(|b| intact(&b));
             let started = ok && std::process::Command::new(&path).arg("/S").creation_flags(0x0000_0008 | 0x0800_0000).spawn().is_ok();
             let _ = slint::invoke_from_event_loop(move || {
                 with_shell(|s| {

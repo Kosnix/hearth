@@ -163,9 +163,35 @@ fn desktop_until_console(event: windows::Win32::Foundation::HANDLE) {
     }
     unsafe { WaitForSingleObject(event, INFINITE) };
     if own_explorer {
-        let _ = Command::new("taskkill").args(["/f", "/im", "explorer.exe"]).status();
+        close_explorer();
     }
     log("retour en mode console");
+}
+
+/// Retour en mode console : une copie de fichiers en cours (fenêtre de progression d'explorer) est
+/// d'abord attendue, puis explorer est prié de quitter, et seulement arrêté de force s'il traîne.
+fn close_explorer() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    let busy = || unsafe { FindWindowW(w!("OperationStatusWindow"), PCWSTR::null()) }.is_ok_and(|h| !h.is_invalid());
+    for _ in 0..1800 {
+        if !busy() {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        // Message de « Quitter l'Explorateur » (Ctrl+Maj+clic droit sur la barre des tâches).
+        let _ = unsafe { PostMessageW(Some(tray), 0x5B4, WPARAM(0), LPARAM(0)) };
+    }
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(250));
+        let up = Command::new("tasklist").args(["/fi", "imagename eq explorer.exe", "/nh"]).creation_flags(NO_WINDOW).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("explorer.exe"));
+        if !up {
+            return;
+        }
+    }
+    let _ = Command::new("taskkill").args(["/f", "/im", "explorer.exe"]).creation_flags(NO_WINDOW).status();
 }
 
 /// Réappliquée à chaque démarrage : les mises à jour Windows peuvent la réactiver.
@@ -221,14 +247,29 @@ fn setup_admin() -> Result<String, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dst = dir.join("hearth-helper.exe");
     fs::copy(env::current_exe().map_err(|e| e.to_string())?, &dst).map_err(|e| format!("copie de l'assistant : {e}"))?;
-    let user = format!("{}\\{}", env::var("USERDOMAIN").unwrap_or_default(), env::var("USERNAME").unwrap_or_default());
-    let ps = format!(
-        "$a = New-ScheduledTaskAction -Execute '{}' -Argument 'elevated'; \
-         $p = New-ScheduledTaskPrincipal -UserId '{user}' -LogonType Interactive -RunLevel Highest; \
-         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3); \
+    // Utilisateur de la console et son dossier Hearth, passés par la console (`setup-admin <compte> <dossier>`) :
+    // l'invite a pu être validée avec un autre compte (administrateur) que celui de l'utilisateur.
+    let me = format!("{}\\{}", env::var("USERDOMAIN").unwrap_or_default(), env::var("USERNAME").unwrap_or_default());
+    let target = env::args().nth(2).filter(|u| !u.trim().is_empty());
+    let data = env::args().nth(3).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| data_dir().to_string_lossy().into_owned());
+    let other = target.as_ref().is_some_and(|u| !u.eq_ignore_ascii_case(&me));
+    // Même compte : ouverture de session interactive, comme avant. Compte administrateur différent : tâche
+    // de ce compte, sans session ouverte (S4U), que l'utilisateur de la console reçoit le droit de lancer.
+    let logon = if other { "S4U" } else { "Interactive" };
+    let mut ps = format!(
+        "$a = New-ScheduledTaskAction -Execute '{}' -Argument 'elevated \"{data}\"'; \
+         $p = New-ScheduledTaskPrincipal -UserId '{me}' -LogonType {logon} -RunLevel Highest; \
+         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12); \
          Register-ScheduledTask -TaskName {ELEVATED_TASK} -Action $a -Principal $p -Settings $s -Force | Out-Null",
         dst.display()
     );
+    if let Some(u) = target.filter(|_| other) {
+        ps.push_str(&format!(
+            "; $sid = (New-Object System.Security.Principal.NTAccount('{u}')).Translate([System.Security.Principal.SecurityIdentifier]).Value; \
+             $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $t = $svc.GetFolder('\\').GetTask('{ELEVATED_TASK}'); \
+             $t.SetSecurityDescriptor($t.GetSecurityDescriptor(4) + \"(A;;GRGX;;;$sid)\", 0)"
+        ));
+    }
     let st = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).creation_flags(NO_WINDOW).status().map_err(|e| e.to_string())?;
     if st.success() {
         Ok("Autorisation administrateur enregistrée.".into())
@@ -239,7 +280,10 @@ fn setup_admin() -> Result<String, String> {
 
 /// Exécuté par la tâche planifiée (élevé) : traite la requête de l'utilisateur, liste fermée d'opérations.
 fn elevated() {
-    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hearth").join("elevated");
+    // Dossier Hearth de l'utilisateur de la console, donné par la tâche (autre compte possible) ; à défaut
+    // (tâche d'une version précédente), celui du compte qui exécute l'assistant.
+    let base = env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hearth"));
+    let dir = base.join("elevated");
     let req = fs::read_to_string(dir.join("request.txt")).unwrap_or_default();
     let _ = fs::remove_file(dir.join("request.txt"));
     let mut parts = req.trim_start_matches('\u{feff}').trim().splitn(2, ' ');
@@ -259,7 +303,7 @@ fn elevated() {
             }
         }
         // Règle de pare-feu entrant pour l'exécutable d'un jeu lancé par Hearth : Windows ne pose plus sa question en plein jeu.
-        (Some("firewall"), Some(path)) if path.to_lowercase().ends_with(".exe") && std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_file() => {
+        (Some("firewall"), Some(path)) if firewall_allowed(path) => {
             let name = format!("Hearth - {path}");
             let exists = Command::new("netsh").args(["advfirewall", "firewall", "show", "rule", &format!("name={name}")]).output().is_ok_and(|o| o.status.success());
             if exists {
@@ -296,6 +340,24 @@ fn elevated() {
             let _ = Command::new("sc").args(["start", "lfsvc"]).creation_flags(NO_WINDOW).status();
             if ok { Ok(()) } else { Err("localisation refusée par Windows".into()) }
         }
+        // Désinstallation de Hearth : règles de pare-feu, masquage HidHide, puis la tâche et l'assistant eux-mêmes.
+        (Some("uninstall"), _) => {
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Get-NetFirewallRule -DisplayName 'Hearth - *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"])
+                .creation_flags(NO_WINDOW)
+                .status();
+            let _ = hidhide(&["--cloak-off"]);
+            let _ = Command::new("schtasks").args(["/delete", "/tn", ELEVATED_TASK, "/f"]).creation_flags(NO_WINDOW).status();
+            if let Ok(me) = env::current_exe() {
+                let dir = me.parent().map(PathBuf::from).unwrap_or_default();
+                // Après la fin de l'assistant (un exécutable en cours ne peut être supprimé).
+                let _ = Command::new("cmd")
+                    .raw_arg(format!("/c ping -n 6 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"", me.display(), dir.display()))
+                    .creation_flags(NO_WINDOW | 0x0000_0008)
+                    .spawn();
+            }
+            Ok(())
+        }
         (Some("hibernate-on"), _) => {
             let ok = Command::new("powercfg").args(["/hibernate", "on"]).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
             if ok { Ok(()) } else { Err("veille prolongée refusée par Windows".into()) }
@@ -307,6 +369,21 @@ fn elevated() {
         Err(e) => format!("error: {e}"),
     };
     let _ = fs::write(dir.join("result.txt"), text);
+}
+
+/// Règle de pare-feu demandée pour un jeu : un vrai .exe, hors de Windows et des dossiers où atterrissent
+/// les fichiers téléchargés ou temporaires (la demande vient d'un fichier que tout programme de
+/// l'utilisateur peut écrire : l'assistant ne doit pas ouvrir le réseau à n'importe quoi).
+fn firewall_allowed(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let low = path.to_lowercase().replace('/', "\\");
+    let windir = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase();
+    low.ends_with(".exe")
+        && p.is_absolute()
+        && p.is_file()
+        && !low.contains("..")
+        && !low.starts_with(&windir)
+        && !["\\appdata\\local\\temp\\", "\\downloads\\", "\\téléchargements\\", "\\windows\\temp\\"].iter().any(|d| low.contains(d))
 }
 
 /// Valeurs DWORD du registre (clé, nom, valeur), en une liste fermée d'appels à `reg`.
@@ -327,7 +404,7 @@ fn windows_update(dir: &std::path::Path) -> Result<(), String> {
     let progress = dir.join("progress.txt");
     let ps = format!(
         "$ErrorActionPreference='Stop'; $p='{}'; \
-         try {{ $s=New-Object -ComObject Microsoft.Update.Session; $s.ClientApplicationID='Hearth'; $r=$s.CreateUpdateSearcher().Search(\"IsInstalled=0 and IsHidden=0\") }} catch {{ exit -1 }}; \
+         try {{ $s=New-Object -ComObject Microsoft.Update.Session; $s.ClientApplicationID='Hearth'; $r=$s.CreateUpdateSearcher().Search(\"IsInstalled=0 and IsHidden=0 and BrowseOnly=0\") }} catch {{ exit -1 }}; \
          $list=@($r.Updates | Where-Object {{ -not ($_.Type -eq 2 -and \"$($_.DriverClass)\" -match 'Display') }}); \
          $n=$list.Count; $k=0; $fail=0; \
          foreach($u in $list){{ $k++; Set-Content -Path $p -Value \"$k/$n|$($u.Title)\" -Encoding UTF8; \
@@ -390,23 +467,46 @@ fn hidhide_release() {
     if hidhide_cli().is_none() || hidhide(&["--cloak-off"]).is_ok() {
         return;
     }
+    admin_request("hidhide-off", 10);
+}
+
+/// Demande à l'assistant administrateur, sans attendre s'il est déjà occupé (installation de mises à
+/// jour Windows : la demande serait ignorée par le planificateur, et son résultat confondu avec celui
+/// de l'opération en cours). Même verrou que la console (`system::admin`) : jamais deux demandes à la fois.
+fn admin_request(op: &str, secs: u64) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+    let Ok(m) = (unsafe { CreateMutexW(None, false, w!(r"Local\HearthElevatedLock")) }) else { return false };
+    let w = unsafe { WaitForSingleObject(m, 2000) };
+    if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
+        let _ = unsafe { CloseHandle(m) };
+        log(&format!("assistant administrateur occupé : {op} abandonné"));
+        return false;
+    }
+    let running = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &format!("(Get-ScheduledTask -TaskName {ELEVATED_TASK} -ErrorAction SilentlyContinue).State")])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "Running");
     let dir = data_dir().join("elevated");
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let _ = fs::remove_file(dir.join("result.txt"));
-    if fs::write(dir.join("request.txt"), "hidhide-off").is_err() {
-        return;
-    }
-    let ran = Command::new("schtasks").args(["/run", "/tn", ELEVATED_TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
-    if ran {
-        for _ in 0..50 {
-            if dir.join("result.txt").exists() {
-                break;
+    let mut done = false;
+    if !running && fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::remove_file(dir.join("result.txt"));
+        if fs::write(dir.join("request.txt"), op).is_ok() && Command::new("schtasks").args(["/run", "/tn", ELEVATED_TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success()) {
+            for _ in 0..secs * 5 {
+                if dir.join("result.txt").exists() {
+                    done = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(200));
         }
     }
+    unsafe {
+        let _ = ReleaseMutex(m);
+        let _ = CloseHandle(m);
+    }
+    done
 }
 
 fn uninstall() -> Result<String, String> {
@@ -414,6 +514,11 @@ fn uninstall() -> Result<String, String> {
     r.ok().map_err(|e| e.to_string())?;
     let ps = "Remove-Item ([Environment]::GetFolderPath('Desktop')+'\\Mode console.lnk') -EA SilentlyContinue";
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", ps]).creation_flags(NO_WINDOW).status();
+    // Assistant administrateur : il retire ses règles de pare-feu, le masquage HidHide, sa tâche et lui-même.
+    let helper = Command::new("schtasks").args(["/query", "/tn", ELEVATED_TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
+    if helper && !admin_request("uninstall", 30) {
+        eprintln!("Assistant administrateur non retiré : supprimez la tâche planifiée {ELEVATED_TASK} en administrateur.");
+    }
     Ok(format!(
         "Explorateur rétabli à la prochaine ouverture de session. Fichiers restants : {}",
         data_dir().display()

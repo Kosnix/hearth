@@ -63,7 +63,14 @@ fn sgdb_find(id: &str, title: &str, key: &str) -> Result<Option<Sgdb>, ()> {
         }
     }
     let s = http::get_json(&format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{}", encode(title)), &h).ok_or(())?;
-    Ok(s["data"][0]["id"].as_i64().map(|i| Sgdb { id: i, auth }))
+    // Le premier résultat seulement s'il ressemble au titre : pour un nom court ou générique
+    // (« Launcher », « Game »), SteamGridDB propose n'importe quoi, et la jaquette serait fausse.
+    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let want = norm(title);
+    let list = s["data"].as_array().cloned().unwrap_or_default();
+    let named = |g: &serde_json::Value| norm(g["name"].as_str().unwrap_or(""));
+    let pick = list.iter().find(|g| named(g) == want).or_else(|| list.iter().find(|g| want.len() >= 4 && (named(g).starts_with(&want) || want.starts_with(&named(g)))));
+    Ok(pick.and_then(|g| g["id"].as_i64()).map(|i| Sgdb { id: i, auth }))
 }
 
 impl Sgdb {

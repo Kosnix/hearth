@@ -116,6 +116,11 @@ impl Shell {
             self.push_notif(&tr("Profils"), &tr("Fermez le jeu en cours avant de changer de profil"));
             return;
         }
+        // La console redémarre : un téléchargement en cours serait perdu.
+        if self.downloads_busy() || self.hearth_dl.borrow().is_some() || stores::steamclient::busy() {
+            self.push_notif(&tr("Profils"), &tr("Attendez la fin des téléchargements avant de changer de profil"));
+            return;
+        }
         let mut s = s;
         s.current = s.profiles[i].id.clone();
         save(&s);
@@ -158,7 +163,14 @@ impl Shell {
         }
         let name = std::mem::take(&mut *self.new_profile.borrow_mut());
         let mut s = load();
-        let id = format!("p{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        // Identifiant unique (millisecondes, et suffixe si un dossier de ce nom existe déjà).
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let mut id = format!("p{ms}");
+        let mut n = 1;
+        while s.profiles.iter().any(|p| p.id == id) || dir_of(&id).exists() {
+            id = format!("p{ms}-{n}");
+            n += 1;
+        }
         let _ = std::fs::create_dir_all(dir_of(&id));
         let photo = self.avatar_commit_photo(&id);
         s.profiles.push(Profile { id, name: name.clone(), avatar: a, photo });

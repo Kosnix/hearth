@@ -72,7 +72,7 @@ fn detect_components() -> [u8; 5] {
     let ok = |b: bool| if b { 2 } else { 0 };
     let vc = |key: &str| hidden_cmd("reg").args(["query", key, "/v", "Installed"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"));
     [
-        ok(system::admin::enabled() && stores::base_dir().join("helper-v6.done").exists()),
+        ok(system::admin::enabled() && stores::base_dir().join("helper-v7.done").exists()),
         ok(hidden_cmd("sc").args(["query", "ViGEmBus"]).output().is_ok_and(|o| o.status.success())),
         ok(vc(r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64")),
         ok(vc(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x86")),
@@ -164,6 +164,9 @@ impl Shell {
                         if let Some(t) = TRIES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|t| t.0 == d.id) {
                             t.2 = true;
                         }
+                        // Une seule manette par passage à cette étape : celle d'un voisin, en mode
+                        // appairage au même moment, n'est pas prise en plus (revenir à l'étape pour une autre).
+                        SCAN.store(false, Ordering::Relaxed);
                     }
                     let name = d.name;
                     let _ = slint::invoke_from_event_loop(move || {
@@ -399,7 +402,7 @@ impl Shell {
             let admin_ok = if todo[0] == 1 { system::admin::setup().is_ok() } else { true };
             if todo[0] == 1 {
                 if admin_ok {
-                    let _ = std::fs::write(stores::base_dir().join("helper-v6.done"), "1");
+                    let _ = std::fs::write(stores::base_dir().join("helper-v7.done"), "1");
                 }
                 post(0, admin_ok);
             }

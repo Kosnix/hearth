@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const URL: &str = "https://github.com/legendary-gl/legendary/releases/download/0.21.1/legendary_windows_x64.exe";
+/// Empreinte SHA-256 de ce fichier précis : un exécutable modifié en route n'est pas lancé.
+const SHA256: &str = "6be77857dc0a6dd33ea7442ce8b5291944ec6da53757f81ca95b57ce794baf5b";
 
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hearth").join("legendary")
@@ -40,7 +42,7 @@ pub fn ensure() -> Result<(), String> {
     }
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let data = crate::download(URL).ok_or("téléchargement de Legendary impossible")?;
-    if !data.starts_with(b"MZ") {
+    if !data.starts_with(b"MZ") || crate::sha256_hex(&data).as_deref() != Some(SHA256) {
         return Err("fichier Legendary invalide".into());
     }
     std::fs::write(exe(), data).map_err(|e| e.to_string())
@@ -77,11 +79,45 @@ fn games_dir() -> PathBuf {
     dir().join("games")
 }
 
-/// Installe un jeu (bloquant, long). `progress(pourcentage, octets/s, secondes restantes)`.
-pub fn install(app: &str, pid: &AtomicU32, progress: impl Fn(f32, f64, Option<u64>)) -> Result<(), String> {
+/// Dossier des jeux Epic sur un autre disque (« D:\ »).
+pub fn games_dir_on(drive: &str) -> PathBuf {
+    PathBuf::from(drive).join("Hearth").join("Epic")
+}
+
+/// Taille installée d'un jeu (octets), d'après Epic (Legendary). Bloquant.
+pub fn size(app: &str) -> Option<u64> {
+    auth().ok()?;
+    let out = cmd(&["info", app, "--json"]).output().ok()?;
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    j["manifest"]["disk_size"].as_u64().or_else(|| j["install"]["disk_size"].as_u64()).filter(|&n| n > 0)
+}
+
+/// Dossier du téléchargement en cours (annoncé par Legendary) : effacé si l'installation est annulée.
+static CURRENT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Le même jeu installé par un autre profil de Hearth (session Legendary distincte) : son dossier.
+fn installed_elsewhere(app: &str) -> Option<PathBuf> {
+    let me = config();
+    let rd = std::fs::read_dir(dir()).ok()?;
+    rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && *p != me && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("config"))).find_map(|c| {
+        let j: serde_json::Value = std::fs::read_to_string(c.join("installed.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())?;
+        j[app]["install_path"].as_str().map(PathBuf::from).filter(|p| p.is_dir())
+    })
+}
+
+/// Installe un jeu (bloquant, long). `base` : dossier des jeux (`None` : celui de Hearth). `progress(pourcentage, octets/s, secondes restantes)`.
+pub fn install(app: &str, base: Option<&std::path::Path>, pid: &AtomicU32, progress: impl Fn(f32, f64, Option<u64>)) -> Result<(), String> {
     auth()?;
-    let base = games_dir();
+    // Déjà installé par un autre profil : repris tel quel (pas de second exemplaire sur le disque).
+    if let Some(path) = installed_elsewhere(app) {
+        let _ = cmd(&["import", app, &path.to_string_lossy()]).output();
+        if installed_json().get(app).is_some() {
+            return Ok(());
+        }
+    }
+    let base = base.map(PathBuf::from).unwrap_or_else(games_dir);
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut c = cmd(&["install", app, "--base-path", &base.to_string_lossy(), "-y", "--skip-sdl"]);
     c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
     let mut child = c.spawn().map_err(|e| e.to_string())?;
@@ -119,6 +155,12 @@ pub fn install(app: &str, pid: &AtomicU32, progress: impl Fn(f32, f64, Option<u6
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let s = text.lock().map(|s| s.clone()).unwrap_or_default();
+        if let Some(i) = s.find("Install path: ") {
+            let p = s[i + "Install path: ".len()..].lines().next().unwrap_or("").trim().to_string();
+            if !p.is_empty() {
+                *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(p));
+            }
+        }
         if let Some(i) = s.rfind("Progress: ") {
             let line = s[i..].lines().next().unwrap_or("");
             let pct: f32 = line["Progress: ".len()..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse().unwrap_or(0.0);
@@ -150,9 +192,19 @@ pub fn uninstall(app: &str) -> bool {
     ensure().is_ok() && cmd(&["uninstall", app, "-y"]).output().is_ok_and(|o| o.status.success())
 }
 
+/// Arrête l'installation en cours et efface ses fichiers partiels (sinon perdus : Legendary ne les
+/// connaît pas comme jeu installé, impossibles à désinstaller depuis Hearth).
 pub fn cancel(pid: u32) {
     if pid != 0 {
         let _ = Command::new("taskkill").args(["/pid", &pid.to_string(), "/t", "/f"]).creation_flags(NO_WINDOW).status();
+    }
+    let partial = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = partial {
+        let known = installed_json().as_object().is_some_and(|m| m.values().any(|g| g["install_path"].as_str().is_some_and(|x| std::path::Path::new(x) == p)));
+        if !known && p.components().count() > 3 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = std::fs::remove_dir_all(&p);
+        }
     }
 }
 

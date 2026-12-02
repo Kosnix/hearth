@@ -173,14 +173,17 @@ pub mod display {
         v
     }
 
-    /// Applique et enregistre le mode (l'enregistrement évite de passer pour un plein écran exclusif).
-    pub fn set_mode(m: Mode) -> bool {
+    /// Applique le mode ; `persist` l'enregistre aussi (Windows le garde, et Hearth ne le prend plus pour
+    /// un plein écran exclusif). Sans `persist`, un essai : Windows revient au mode enregistré à la
+    /// prochaine ouverture de session même si personne ne confirme.
+    pub fn set_mode(m: Mode, persist: bool) -> bool {
         let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
         dm.dmPelsWidth = m.w;
         dm.dmPelsHeight = m.h;
         dm.dmDisplayFrequency = m.hz;
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, CDS_UPDATEREGISTRY, None) == DISP_CHANGE_SUCCESSFUL }
+        let flags = if persist { CDS_UPDATEREGISTRY } else { CDS_TYPE(0) };
+        unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, flags, None) == DISP_CHANGE_SUCCESSFUL }
     }
 
     pub fn set_brightness(pct: u32) {
@@ -302,8 +305,7 @@ pub mod wifi {
                     .collect()
             })
             .unwrap_or_default();
-        v.sort_by_key(|n| (!n.connected, std::cmp::Reverse(n.bars)));
-        v.dedup_by(|a, b| a.ssid == b.ssid);
+        super::best_per_ssid(&mut v);
         v
     }
 
@@ -392,6 +394,12 @@ pub mod pads {
                 pads[i].battery = Some(pct);
                 pads[i].charging = charging;
             }
+        } else {
+            // Plusieurs manettes Sony : la valeur de Windows, souvent fausse en Bluetooth (fausses
+            // alertes de batterie faible), n'est pas affichée.
+            for &i in &sony {
+                pads[i].battery = None;
+            }
         }
         pads
     }
@@ -427,7 +435,8 @@ pub mod updates {
             let s: IUpdateSession = CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
             let u = s
                 .CreateUpdateSearcher()
-                .and_then(|u| u.Search(&BSTR::from("IsInstalled=0 and IsHidden=0")))
+                // Hors mises à jour facultatives (préversions, pilotes optionnels : « BrowseOnly »).
+                .and_then(|u| u.Search(&BSTR::from("IsInstalled=0 and IsHidden=0 and BrowseOnly=0")))
                 .and_then(|r| r.Updates())
                 .map_err(|e| e.to_string())?;
             let n = u.Count().map_err(|e| e.to_string())?;
@@ -519,6 +528,16 @@ mod netsh {
         out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
     }
 
+    /// Comme `run`, avec `%HEARTH_ARG%` remplacé par `arg` (sans interprétation par cmd).
+    fn run_with(args: &str, arg: &str) -> String {
+        let out = Command::new("cmd")
+            .raw_arg(format!("/c chcp 65001 >nul & netsh wlan {args}"))
+            .env("HEARTH_ARG", arg)
+            .creation_flags(0x0800_0000)
+            .output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    }
+
     fn value(line: &str) -> Option<&str> {
         line.split_once(':').map(|(_, v)| v.trim())
     }
@@ -564,8 +583,7 @@ mod netsh {
             }
         }
         v.retain(|n| !n.ssid.is_empty());
-        v.sort_by_key(|n| (!n.connected, std::cmp::Reverse(n.bars)));
-        v.dedup_by(|a, b| a.ssid == b.ssid);
+        super::best_per_ssid(&mut v);
         v
     }
 
@@ -642,9 +660,11 @@ mod netsh {
                 return false;
             }
             let _guard = TempProfile(path.clone());
-            run(&format!("add profile filename=\"{}\"", path.display()));
+            run_with("add profile filename=\"%HEARTH_ARG%\"", &path.to_string_lossy());
         }
-        let out = run(&format!("connect name=\"{ssid}\""));
+        // Nom passé par une variable d'environnement : un `%` ou un `&` dans le nom du réseau n'est pas
+        // interprété par cmd (la valeur d'une variable n'est développée qu'une fois).
+        let out = run_with("connect name=\"%HEARTH_ARG%\"", ssid);
         // Le message de succès varie selon la langue : on vérifie l'état réel après quelques secondes.
         let _ = out;
         for _ in 0..10 {
@@ -706,8 +726,22 @@ pub mod sfx;
 mod extra;
 pub use extra::{about, bluetooth, install, net, power};
 
-/// Ouvre une adresse (steam://, com.epicgames.launcher://, https://…) dans l'application associée, sans fenêtre de console.
+/// Ouvre une adresse (steam://, com.epicgames.launcher://, https://…) dans l'application associée. Par
+/// ShellExecute, pas `cmd /c start` : un `&` ou un `%` d'une adresse y était interprété par cmd.
 pub fn open_uri(uri: &str) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "", uri]).creation_flags(0x0800_0000).spawn();
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let u = HSTRING::from(uri);
+    unsafe {
+        ShellExecuteW(None, w!("open"), &u, None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Un seul réseau par nom (2,4 et 5 GHz, plusieurs bornes) : celui auquel on est connecté, sinon le
+/// meilleur signal ; puis l'ordre d'affichage (connecté d'abord, signal décroissant).
+fn best_per_ssid(v: &mut Vec<wifi::Net>) {
+    v.sort_by(|a, b| a.ssid.cmp(&b.ssid).then(b.connected.cmp(&a.connected)).then(b.bars.cmp(&a.bars)));
+    v.dedup_by(|a, b| a.ssid == b.ssid);
+    v.sort_by_key(|n| (!n.connected, std::cmp::Reverse(n.bars)));
 }

@@ -1,4 +1,4 @@
-# Outils de test autonome de Hearth (à dot-sourcer : . .\tools\dev.ps1)
+﻿# Outils de test autonome de Hearth (à dot-sourcer : . .\tools\dev.ps1)
 #   Deploy          compile, arrête la console, copie les binaires installés, relance
 #   Press 'g'       simule un bouton : up down left right enter back g(uide) m(enu) tri sq l1 r1
 #   Fg              décrit la fenêtre au premier plan
@@ -43,6 +43,8 @@ function Deploy {
     & "$PSScriptRoot\..\target\release\hearth.exe" install | Out-Null
     Start-Sleep 3
     Remove-Item "$script:HearthApp\staged" -Recurse -Force -ErrorAction SilentlyContinue
+    # Raccourcis Ctrl+Alt+Maj+F1..F12 (Press) : actifs seulement avec ce fichier.
+    New-Item -ItemType File -Force "$env:LOCALAPPDATA\Hearth\dev-keys" | Out-Null
     Start-Process "$script:HearthApp\hearth.exe"
     for ($i = 0; $i -lt 40 -and -not (Get-Process hearth-shell -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
     Start-Sleep 1

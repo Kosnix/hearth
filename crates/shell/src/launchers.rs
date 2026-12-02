@@ -24,12 +24,13 @@ pub fn needed(g: &Game) -> Option<Launcher> {
     // Jeux installés par le lanceur Epic (pas ceux de Legendary, qui gère lui-même l'authentification) :
     // beaucoup refusent de démarrer, ou démarrent hors ligne, sans le lanceur.
     if g.id.starts_with("epic-") && exe != stores::epiccmd::exe() {
-        let exe = first_existing(&[
+        // Emplacement réel (registre), sinon les dossiers par défaut.
+        let exe = stores::launcher_exe("Epic Games").or_else(|| first_existing(&[
             r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
             r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
             r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe",
             r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe",
-        ])?;
+        ]))?;
         return Some(Launcher { exe, procs: &["epicgameslauncher.exe"], args: &["-silent"] });
     }
     // GOG : seuls les jeux qui embarquent le SDK Galaxy (succès, multijoueur) en dépendent ; les autres
@@ -39,7 +40,7 @@ pub fn needed(g: &Game) -> Option<Launcher> {
         if !["Galaxy64.dll", "Galaxy.dll"].iter().any(|d| dir.join(d).exists()) {
             return None;
         }
-        let exe = first_existing(&[r"C:\Program Files (x86)\GOG Galaxy\GalaxyClient.exe", r"C:\Program Files\GOG Galaxy\GalaxyClient.exe"])?;
+        let exe = stores::launcher_exe("GOG").or_else(|| first_existing(&[r"C:\Program Files (x86)\GOG Galaxy\GalaxyClient.exe", r"C:\Program Files\GOG Galaxy\GalaxyClient.exe"]))?;
         return Some(Launcher { exe, procs: &["galaxyclient.exe"], args: &[] });
     }
     None

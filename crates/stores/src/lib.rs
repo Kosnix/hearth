@@ -322,6 +322,19 @@ pub fn fetch_json(url: &str) -> Option<serde_json::Value> {
 }
 
 /// Empreinte SHA-256 (hexadécimal minuscule), pour vérifier un fichier téléchargé.
+/// Lanceur Epic Games ou GOG Galaxy installé, où qu'il soit (registre de Windows), pour démarrer
+/// avant un jeu qui en a besoin.
+pub fn launcher_exe(store: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let p = match store {
+        // Commande associée aux liens com.epicgames.launcher:// : « "C:\…\EpicGamesLauncher.exe" %1 ».
+        "Epic Games" => reg::string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\com.epicgames.launcher\shell\open\command", "")
+            .and_then(|c| c.split('"').nth(1).map(std::path::PathBuf::from)),
+        "GOG" => reg::string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths", "client").map(|d| std::path::PathBuf::from(d).join("GalaxyClient.exe")),
+        _ => None,
+    };
+    p.filter(|p| p.is_file())
+}
 pub fn sha256_hex(data: &[u8]) -> Option<String> {
     use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
     let mut out = [0u8; 32];

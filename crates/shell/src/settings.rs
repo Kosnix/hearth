@@ -568,7 +568,7 @@ impl Settings {
                     if let (Some(prev), Some(new)) = (display::current_mode(), s.chosen()) {
                         if prev == new {
                             s.message = tr("Déjà le mode actuel");
-                        } else if display::set_mode(new) {
+                        } else if display::set_mode(new, false) {
                             s.revert = Some((prev, CONFIRM_SECS));
                             out = Outcome::DisplayChanged;
                         }
@@ -581,10 +581,17 @@ impl Settings {
                 (4, d) if d != 0 => i18n::set_dim_min(cycle(&DIM_CHOICES, Some(i18n::dim_min()), d)),
                 _ => {}
             },
-            (1, 0, 0) => s.revert = None, // garder
+            // Garder : le mode d'essai est maintenant enregistré.
+            (1, 0, 0) => {
+                if s.revert.take().is_some() {
+                    if let Some(m) = display::current_mode() {
+                        display::set_mode(m, true);
+                    }
+                }
+            }
             (1, 1, 0) => {
                 if let Some((prev, _)) = s.revert.take() {
-                    display::set_mode(prev);
+                    display::set_mode(prev, true);
                     s.load_display();
                     out = Outcome::DisplayChanged;
                 }
@@ -687,7 +694,7 @@ impl Settings {
             return false;
         }
         s.revert = None;
-        display::set_mode(prev);
+        display::set_mode(prev, true);
         s.load_display();
         true
     }
@@ -857,7 +864,7 @@ fn account_rows(accounts: &[(String, bool, Option<String>)]) -> Vec<(String, Str
         }
         if name == "@admin" {
             // Activée mais d'une version antérieure (invite de mise à jour non validée) : à refaire.
-            let current = *detected && stores::base_dir().join("helper-v6.done").exists();
+            let current = *detected && stores::base_dir().join("helper-v7.done").exists();
             let value = if current {
                 tr("Activée")
             } else if *detected {

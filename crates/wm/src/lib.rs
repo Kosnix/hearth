@@ -34,8 +34,38 @@ const MIN_H: i32 = 480;
 /// lanceur relance hors du job (élévation), suivis par `tree` (filiation, même via un parent disparu).
 pub struct Session {
     job: HANDLE,
+    /// Dossier du jeu servant à reconnaître ses fenêtres ; vide pour un dossier trop large (Bureau,
+    /// Téléchargements, racine d'un disque…) où d'autres programmes que le jeu sont rangés.
     dir: PathBuf,
     tree: ProcTree,
+}
+
+/// Dossier partagé par beaucoup de programmes : ne permet pas de dire qu'une fenêtre est celle du jeu.
+fn broad_dir(d: &Path) -> bool {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let mut broad: Vec<PathBuf> = vec![home.clone(), home.join("Desktop"), home.join("Downloads"), home.join("Documents"), home.join("OneDrive")];
+    broad.extend(["ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "ProgramData", "PUBLIC"].iter().filter_map(|k| env(k)));
+    // « C:\ » : préfixe et racine, deux composants.
+    d.components().count() <= 2 || broad.iter().any(|b| b.as_path() == d)
+}
+
+/// Bloc d'environnement des jeux : celui de Hearth, sans ses propres réglages (`SLINT_*`, `HEARTH_*`).
+fn game_env() -> Vec<u16> {
+    let mut block: Vec<u16> = vec![];
+    for (k, v) in std::env::vars_os() {
+        let ks = k.to_string_lossy().to_uppercase();
+        if ks.starts_with("SLINT_") || ks.starts_with("HEARTH_") {
+            continue;
+        }
+        let mut kv = k.clone();
+        kv.push("=");
+        kv.push(v);
+        block.extend(kv.to_string_lossy().encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 impl Session {
@@ -52,12 +82,14 @@ impl Session {
         let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
         let cwd = HSTRING::from(dir.as_os_str());
         let cwd = if dir.as_os_str().is_empty() { PCWSTR::null() } else { PCWSTR(cwd.as_ptr()) };
+        let env = game_env();
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null())?;
             let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             // Suspendu le temps de l'ajouter au job, pour que ses enfants y soient aussi.
-            if let Err(e) = CreateProcessW(PCWSTR::null(), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, None, cwd, &si, &mut pi) {
+            let flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            if let Err(e) = CreateProcessW(PCWSTR::null(), Some(PWSTR(line.as_mut_ptr())), None, None, false, flags, Some(env.as_ptr().cast()), cwd, &si, &mut pi) {
                 let _ = CloseHandle(job);
                 return Err(e);
             }
@@ -65,6 +97,7 @@ impl Session {
             ResumeThread(pi.hThread);
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
+            let dir = if broad_dir(&dir) { PathBuf::new() } else { dir };
             Ok(Session { job, dir, tree: ProcTree::new(pi.dwProcessId) })
         }
     }
@@ -254,6 +287,12 @@ fn top_windows() -> Vec<HWND> {
     v
 }
 
+/// Fenêtre de dialogue ou fenêtre normale d'une application (barre de titre, ou rattachée à une autre) :
+/// l'utilisateur s'en sert, elle ne doit pas se voir reprendre le premier plan.
+pub fn is_dialog_like(h: HWND) -> bool {
+    unsafe { GetWindow(h, GW_OWNER).is_ok() || GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 }
+}
+
 /// Visible, sans propriétaire, pas une fenêtre d'outil.
 pub fn is_main_window(h: HWND) -> bool {
     unsafe {
@@ -411,7 +450,15 @@ pub fn is_visible(h: HWND) -> bool {
 
 /// Rectangle de l'écran principal (pixels physiques).
 pub fn primary_monitor() -> (i32, i32, i32, i32) {
-    let m = monitor_rect(unsafe { GetDesktopWindow() });
+    // Écran principal de Windows (origin 0,0) : la fenêtre du bureau, elle, couvre tous les écrans et
+    // désignait celui qui en recouvre la plus grande part (pas forcément le principal).
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+    }
+    let m = mi.rcMonitor;
     (m.left, m.top, m.right - m.left, m.bottom - m.top)
 }
 
@@ -422,13 +469,19 @@ pub fn focus(h: HWND) {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() } },
     };
+    // F24 (touche absente des claviers) tapée pendant Alt : Alt seul, relâché, ouvrirait la barre de
+    // menus des applications fenêtrées (émulateurs…).
+    let other = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_F24, dwFlags: flags, ..Default::default() } },
+    };
     unsafe {
         SendInput(&[key(KEYBD_EVENT_FLAGS(0))], size_of::<INPUT>() as i32);
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
         let _ = SetForegroundWindow(h);
-        SendInput(&[key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+        SendInput(&[other(KEYBD_EVENT_FLAGS(0)), other(KEYEVENTF_KEYUP), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
     }
 }
 

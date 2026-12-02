@@ -26,18 +26,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Écart heure locale − UTC, en secondes (fuseaux de −12 h à +12 h).
+/// Écart heure locale − UTC, en secondes, dates comprises (fuseaux au-delà de ±12 h : Nouvelle-Zélande
+/// en été, Tonga, Kiribati…).
 fn local_offset() -> i64 {
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
     let (l, u) = unsafe { (GetLocalTime(), GetSystemTime()) };
-    let mins = |h: u16, m: u16| h as i64 * 60 + m as i64;
-    let mut d = mins(l.wHour, l.wMinute) - mins(u.wHour, u.wMinute);
-    if d > 720 {
-        d -= 1440;
-    } else if d < -720 {
-        d += 1440;
-    }
-    d * 60
+    // Jours depuis une origine fixe (calendrier grégorien), pour comparer deux dates.
+    let days = |y: u16, m: u16, d: u16| {
+        let (y, m) = if m <= 2 { (y as i64 - 1, m as i64 + 12) } else { (y as i64, m as i64) };
+        365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d as i64
+    };
+    let mins = |y, mo, d, h: u16, mi: u16| days(y, mo, d) * 1440 + h as i64 * 60 + mi as i64;
+    (mins(l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute) - mins(u.wYear, u.wMonth, u.wDay, u.wHour, u.wMinute)) * 60
 }
 
 /// Jours de calendrier (heure locale) écoulés depuis `last` : une partie d'hier soir à 23 h est

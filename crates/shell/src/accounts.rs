@@ -48,6 +48,11 @@ impl Shell {
                             if store == "GOG" {
                                 s.open_client(&store);
                             }
+                            // Le jeu qui a demandé ce client : son installation reprend d'elle-même.
+                            let then = s.client_then.borrow_mut().take().filter(|(st, _)| *st == store).map(|(_, id)| id);
+                            if let Some(g) = then.and_then(|id| s.games.borrow().iter().find(|g| g.id == id).cloned()) {
+                                s.install_owned(&g);
+                            }
                         }
                         Err(e) => s.push_notif(&tr("Installation"), &format!("{store} : {} ({e})", tr("échec de l'installation du client"))),
                     }
@@ -131,6 +136,20 @@ impl Shell {
                         }
                     }
                 }
+                // 5 minutes sans validation : le QR code n'est plus valable, l'écran se ferme et le dit.
+                let store = ch.store.to_string();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_shell(|s| {
+                        if LOGIN_GEN.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        s.login_cancel();
+                        if s.ui.get_zone() == 5 {
+                            s.ui.set_zone(s.ui.get_qr_return());
+                        }
+                        s.push_notif(&tr("Connexion"), &format!("{store} : {}", tr("QR code expiré, recommencez la connexion")));
+                    })
+                });
             });
         }
     }
@@ -307,6 +326,7 @@ impl Shell {
         }
         let detected = self.store_status.borrow().iter().any(|(n, d, _)| *n == g.store && *d);
         if !detected {
+            *self.client_then.borrow_mut() = Some((g.store.clone(), g.id.clone()));
             self.account_install_client(g.store.clone());
             return;
         }

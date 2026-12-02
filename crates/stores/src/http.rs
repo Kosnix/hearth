@@ -71,18 +71,13 @@ fn request_raw_progress(
                 let mut status = 0u32;
                 let mut len = size_of::<u32>() as u32;
                 WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut c_void), &mut len, std::ptr::null_mut()).ok()?;
-                let mut total = 0u32;
-                let mut tlen = size_of::<u32>() as u32;
-                let total = WinHttpQueryHeaders(
-                    req,
-                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                    PCWSTR::null(),
-                    Some(&mut total as *mut u32 as *mut c_void),
-                    &mut tlen,
-                    std::ptr::null_mut(),
-                )
-                .is_ok()
-                .then_some(total as u64);
+                // En texte : la version numérique de WinHTTP s'arrête à 4 Go (32 bits).
+                let mut tbuf = [0u16; 32];
+                let mut tlen = (tbuf.len() * 2) as u32;
+                let total = WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, PCWSTR::null(), Some(tbuf.as_mut_ptr().cast()), &mut tlen, std::ptr::null_mut())
+                    .is_ok()
+                    .then(|| String::from_utf16_lossy(&tbuf[..(tlen as usize / 2).min(tbuf.len())]).trim().parse::<u64>().ok())
+                    .flatten();
                 let mut data = Vec::new();
                 loop {
                     let mut avail = 0u32;

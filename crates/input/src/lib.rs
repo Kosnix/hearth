@@ -156,9 +156,9 @@ pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
             }
             let now = Instant::now();
             // Un stick/croix qui reste bloqué dans une direction (lecture HID parasite, dérive) ne doit pas
-            // faire défiler le menu indéfiniment : passé 6 s de maintien continu, la répétition s'arrête
-            // jusqu'au relâchement (une vraie pression, elle, se relâche bien avant).
-            let stuck = now.duration_since(hold_start) > Duration::from_secs(6);
+            // faire défiler le menu indéfiniment : passé 30 s de maintien continu, la répétition s'arrête
+            // jusqu'au relâchement (assez pour parcourir toute une grande bibliothèque d'un seul appui).
+            let stuck = now.duration_since(hold_start) > Duration::from_secs(30);
             if pressed & DIRS != 0 {
                 next_repeat = now + REPEAT_DELAY;
                 hold_start = now;
@@ -208,6 +208,12 @@ const HOTKEYS: [(VIRTUAL_KEY, Nav); 12] = [
 ];
 
 fn register_hotkeys() {
+    // Raccourcis de test réservés au poste de développement (fichier `dev-keys` dans le dossier de
+    // Hearth, posé par tools/dev.ps1) : sinon ils seraient pris à toutes les autres applications.
+    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Hearth");
+    if !base.join("dev-keys").exists() && std::env::var_os("HEARTH_DEV_TOPMOST").is_none() {
+        return;
+    }
     // Test : HEARTH_DEV_TOPMOST décale les raccourcis sur F13..F20 (une autre instance peut garder F1..F8).
     let shift = if std::env::var_os("HEARTH_DEV_TOPMOST").is_some() { 12 } else { 0 };
     let mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
