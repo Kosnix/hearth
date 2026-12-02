@@ -115,6 +115,8 @@ struct Shell {
     /// Dernier état réseau relevé (i32::MIN : aucun encore) et alerte batterie déjà donnée (`status_alerts`).
     last_net: Cell<i32>,
     pad_low_warned: Cell<bool>,
+    /// Relevés de batterie de suite : > 0 faibles, < 0 corrects (voir `status_alerts`).
+    pad_streak: Cell<i8>,
     net_pending: Cell<bool>,
     desktop: RefCell<Option<DesktopWindow>>,
     desk_games: Rc<VecModel<DeskGame>>,
@@ -187,6 +189,8 @@ struct Shell {
     dl_acts: RefCell<Vec<scmd::RowAct>>,
     steam_live: RefCell<Vec<(String, String, u64, u64)>>,
     dl_tick_n: Cell<u32>,
+    /// Jeux Steam dont la taille est en cours de lecture (avant le menu « Où installer ? »).
+    steam_sizing: RefCell<std::collections::HashSet<String>>,
     wu: RefCell<winupd::Wu>,
     hearth_update: RefCell<Option<(String, String)>>,
     hearth_prompted: Cell<bool>,
@@ -348,6 +352,7 @@ fn main() -> Result<(), slint::PlatformError> {
         status_n: Cell::new(0),
         last_net: Cell::new(i32::MIN),
         pad_low_warned: Cell::new(false),
+        pad_streak: Cell::new(0),
         net_pending: Cell::new(false),
         desktop: RefCell::new(None),
         desk_games: Rc::new(VecModel::default()),
@@ -407,6 +412,7 @@ fn main() -> Result<(), slint::PlatformError> {
         dl_acts: RefCell::new(vec![]),
         steam_live: RefCell::new(vec![]),
         dl_tick_n: Cell::new(0),
+        steam_sizing: RefCell::new(Default::default()),
         wu: RefCell::new(Default::default()),
         hearth_update: RefCell::new(None),
         hearth_prompted: Cell::new(false),
@@ -937,6 +943,8 @@ impl Shell {
         if !resuming {
             self.begin_splash(i, g.uri.is_some());
             self.launch_snapshot(i);
+            // Dernière partie notée dès le lancement (l'ordre de Jeux suit au prochain affichage).
+            playtime::touch(&playtime_key(&g));
         }
         // Jeux Steam : client lancé et connecté, superposition Steam coupée (une fois), fenêtre Steam réduite.
         let steam_uri = g.uri.is_some() && g.store == "Steam";
@@ -1776,11 +1784,17 @@ impl Shell {
                 self.push_notif(&tr("Réseau"), &tr("Connexion rétablie"));
             }
         }
+        // Batterie : deux relevés de suite (20 s) pour alerter comme pour réarmer — une lecture isolée
+        // fausse (l'autre source, Windows, peut donner autre chose) ne déclenche pas d'alerte en boucle.
         let low = (0..=15).contains(&pad) && !charging;
-        if low && !self.pad_low_warned.get() {
+        let ok = charging || pad > 25;
+        let n = self.pad_streak.get();
+        let n = if low { if n > 0 { n + 1 } else { 1 } } else if ok { if n < 0 { n - 1 } else { -1 } } else { 0 };
+        self.pad_streak.set(n.clamp(-2, 2));
+        if n >= 2 && !self.pad_low_warned.get() {
             self.pad_low_warned.set(true);
             self.push_notif(&tr("Manette"), &format!("{} ({pad} %)", tr("Batterie faible")));
-        } else if charging || pad > 25 {
+        } else if n <= -2 {
             self.pad_low_warned.set(false);
         }
     }
@@ -3375,12 +3389,17 @@ impl Shell {
         }
         let n = self.screen_changed.get() + 1;
         self.screen_changed.set(n);
-        // Une seule relance de ce type par quart d'heure : un écran qui annonce des définitions
-        // changeantes ne doit pas faire relancer Hearth en boucle.
+        // Pas deux relances par quart d'heure pour la même définition (un écran qui l'annonce mal ne
+        // doit pas faire relancer Hearth en boucle) ; une autre définition (TV branchée puis débranchée)
+        // relance, elle, tout de suite.
         let mark = stores::base_dir().join("screen-restart.txt");
-        let recent = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| unix_ms().saturating_sub(t) < 15 * 60_000);
+        let target = format!("{}x{}", now.2, now.3);
+        let recent = std::fs::read_to_string(&mark).ok().is_some_and(|t| {
+            let (ms, size) = t.trim().split_once(' ').unwrap_or((t.trim(), ""));
+            size == target && ms.parse::<u64>().is_ok_and(|ms| unix_ms().saturating_sub(ms) < 15 * 60_000)
+        });
         if n >= 5 && !recent {
-            let _ = std::fs::write(&mark, unix_ms().to_string());
+            let _ = std::fs::write(&mark, format!("{} {target}", unix_ms()));
             power_do(3);
         }
     }

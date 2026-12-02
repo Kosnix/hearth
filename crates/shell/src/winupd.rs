@@ -22,19 +22,34 @@ pub struct Wu {
 impl Shell {
     /// Recherche (en tâche de fond, sans droits administrateur).
     pub fn wu_check(&self, manual: bool) {
+        self.wu_search(manual, manual);
+    }
+
+    /// `manual` : hors de la chaîne automatique des 6 h ; `tell` : messages de recherche et de résultat.
+    fn wu_search(&self, manual: bool, tell: bool) {
         {
             let mut w = self.wu.borrow_mut();
             if w.searching || w.installing.is_some() {
+                drop(w);
+                if tell {
+                    self.push_notif("Windows Update", &tr(if self.wu_busy() { "Installation des mises à jour…" } else { "Recherche des mises à jour…" }));
+                } else if !manual {
+                    // Recherche automatique tombée pendant une autre : la chaîne des 6 h ne doit pas s'arrêter.
+                    slint::Timer::single_shot(Duration::from_secs(600), || with_shell(|s| s.wu_check(false)));
+                }
                 return;
             }
             w.searching = true;
+        }
+        if tell {
+            self.push_notif("Windows Update", &tr("Recherche des mises à jour…"));
         }
         std::thread::spawn(move || {
             let r = system::updates::list();
             let reboot = system::updates::reboot_required();
             let _ = slint::invoke_from_event_loop(move || {
                 with_shell(|s| {
-                    let fresh = {
+                    let (fresh, found) = {
                         let mut w = s.wu.borrow_mut();
                         w.searching = false;
                         w.reboot = reboot;
@@ -43,13 +58,23 @@ impl Shell {
                                 let fresh = list.iter().any(|t| !w.pending.contains(t));
                                 w.pending = list;
                                 w.error = None;
-                                fresh.then_some(w.pending.len())
+                                (fresh.then_some(w.pending.len()), Some(w.pending.len()))
                             }
-                            Err(_) => None,
+                            Err(_) => (None, None),
                         }
                     };
                     if let Some(n) = fresh.filter(|_| !manual) {
                         s.push_notif("Windows Update", &format!("{n} {}", tr("mise(s) à jour disponible(s)")));
+                    }
+                    // Recherche demandée : toujours une réponse (à jour, trouvées, ou impossible).
+                    if tell {
+                        let msg = match found {
+                            Some(0) if reboot => tr("Redémarrage nécessaire pour terminer"),
+                            Some(0) => tr("Windows est à jour"),
+                            Some(n) => format!("{n} {}", tr("mise(s) à jour disponible(s)")),
+                            None => tr("Recherche impossible (réseau ?)"),
+                        };
+                        s.push_notif("Windows Update", &msg);
                     }
                     if !manual {
                         slint::Timer::single_shot(Duration::from_secs(6 * 3600), || with_shell(|s| s.wu_check(false)));
@@ -114,7 +139,7 @@ impl Shell {
                         Ok(()) => s.push_notif("Windows Update", &tr("Mises à jour installées")),
                         Err(e) => s.push_notif("Windows Update", &format!("{} : {e}", tr("échec"))),
                     }
-                    s.wu_check(true);
+                    s.wu_search(true, false);
                 })
             });
         });

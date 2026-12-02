@@ -73,8 +73,9 @@ fn supervise() {
             );
         }
         // Garde-fou : relances répétées (plantages espacés ou relances demandées en boucle) → bureau.
+        // Un changement de profil (code 11), demandé par l'utilisateur, ne compte pas.
         restarts.retain(|t| t.elapsed() < LOOP_WINDOW);
-        if code != EXIT_DESKTOP && code != 0 {
+        if code != EXIT_DESKTOP && code != 0 && code != 11 {
             restarts.push(Instant::now());
             if restarts.len() >= MAX_RESTARTS {
                 log(&format!("relances en boucle (code {code}) : repli sur le bureau"));

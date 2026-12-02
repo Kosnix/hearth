@@ -59,9 +59,14 @@ impl Shell {
         if mode == "none" {
             return;
         }
-        let keep_steam = mode == "nosteam";
+        // Steam n'est jamais fermé pendant qu'il installe un jeu pour Hearth (il a pu être relancé par
+        // l'installation pendant la partie, et paraître alors « démarré pour le jeu ») ni pendant ses
+        // propres téléchargements.
+        let steam_dl = stores::steamclient::busy() || self.dl.borrow().iter().any(|d| !d.appid.starts_with("epic:") && matches!(d.state, crate::scmd::DlState::Active | crate::scmd::DlState::Queued));
+        let keep_steam = mode == "nosteam" || steam_dl;
         let before: HashSet<u32> = sets.iter().skip(1).fold(sets[0].clone(), |acc, s| acc.intersection(s).copied().collect());
         std::thread::spawn(move || {
+            let keep_steam = keep_steam || !stores::steamclient::downloads().is_empty();
             let new: Vec<wm::proctree::Proc> =
                 wm::proctree::snapshot().into_iter().filter(|p| !before.contains(&p.pid) && is_launcher(&p.exe) && !(keep_steam && p.exe.starts_with("steam"))).collect();
             let steam = new.iter().any(|p| p.exe == "steam.exe");

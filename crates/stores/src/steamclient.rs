@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::steam::{libraries, pairs, root, steam_running};
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Bibliothèque Steam où installer : existante, ou à créer (`X:\SteamLibrary`) sur un autre disque.
 #[derive(Clone, Debug)]
@@ -29,10 +30,11 @@ fn drive_of(p: &Path) -> String {
 }
 
 /// Bibliothèques existantes, puis une bibliothèque à créer sur chaque autre disque fixe.
-/// `drives` : disques fixes (« D:\ ») et leur place libre.
-pub fn libs(drives: &[(String, u64)]) -> Vec<Lib> {
+/// `drives` : disques (« D:\ »), place libre, amovible (clé, carte SD : une bibliothèque Steam déjà
+/// là est proposée, aucune n'y est créée).
+pub fn libs(drives: &[(String, u64, bool)]) -> Vec<Lib> {
     let Some(r) = root() else { return vec![] };
-    let free = |d: &str| drives.iter().find(|(n, _)| n.eq_ignore_ascii_case(d)).map_or(0, |(_, f)| *f);
+    let free = |d: &str| drives.iter().find(|(n, ..)| n.eq_ignore_ascii_case(d)).map_or(0, |(_, f, _)| *f);
     let key = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
     let mut v: Vec<Lib> = vec![];
     for p in libraries(&r).into_iter().filter(|p| p.exists()) {
@@ -40,14 +42,13 @@ pub fn libs(drives: &[(String, u64)]) -> Vec<Lib> {
             v.push(Lib { free: free(&drive_of(&p)), path: PathBuf::from(p.to_string_lossy().replace('/', "\\")), new: false });
         }
     }
-    for (d, f) in drives {
-        if !v.iter().any(|l| drive_of(&l.path).eq_ignore_ascii_case(d)) {
+    for (d, f, removable) in drives {
+        if !removable && !v.iter().any(|l| drive_of(&l.path).eq_ignore_ascii_case(d)) {
             v.push(Lib { path: PathBuf::from(d).join("SteamLibrary"), free: *f, new: true });
         }
     }
     v
 }
-
 fn all_libs() -> Vec<PathBuf> {
     root().map(|r| libraries(&r)).unwrap_or_default()
 }
@@ -75,6 +76,7 @@ pub fn installed(appid: &str) -> bool {
 }
 
 /// Téléchargements en cours côté Steam (installations et mises à jour) : (appid, nom, fait, total).
+/// `fait` vaut 0 jusqu'à la fin chez Steam : à n'afficher que s'il avance.
 pub fn downloads() -> Vec<(String, String, u64, u64)> {
     let mut out = vec![];
     for l in all_libs() {
@@ -106,16 +108,24 @@ fn steam_written() -> Option<u64> {
     ok.then_some(c.WriteTransferCount)
 }
 
-/// Taille à écrire (« stage … /N ») annoncée par Steam au début de l'installation, dans son journal.
-fn stage_total(appid: &str) -> Option<u64> {
-    let log = root()?.join("logs").join("content_log.txt");
-    let bytes = std::fs::read(log).ok()?;
-    let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(256 * 1024)..]).into_owned();
+fn content_log() -> Option<PathBuf> {
+    Some(root()?.join("logs").join("content_log.txt"))
+}
+
+fn log_len() -> u64 {
+    content_log().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+}
+
+/// Taille à écrire (« stage … /N ») annoncée par Steam au début de cette installation : seulement
+/// dans la partie du journal écrite depuis `from` (pas celle d'un essai précédent du même jeu).
+fn stage_total(appid: &str, from: u64) -> Option<u64> {
+    let bytes = std::fs::read(content_log()?).ok()?;
+    let start = if (from as usize) <= bytes.len() { from as usize } else { 0 };
+    let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
     let line = tail.lines().rev().find(|l| l.contains(&format!("AppID {appid} update started")))?;
     let stage = &line[line.find("stage ")? + 6..];
     stage.split_whitespace().next()?.split('/').nth(1)?.trim_end_matches(',').parse().ok()
 }
-
 fn shutdown() {
     if steam_running() {
         crate::steam::client_shutdown();
@@ -143,13 +153,20 @@ fn add_library(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path.join("steamapps").join("common")).map_err(|e| e.to_string())?;
     let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     let _ = std::fs::write(path.join("libraryfolder.vdf"), format!("\"libraryfolder\"\n{{\n\t\"contentid\"\t\t\"{id}\"\n\t\"label\"\t\t\"\"\n}}\n"));
-    let n = pairs(&text).iter().filter(|(k, _)| k == "path").count();
+    // Numéro suivant le plus grand existant : la liste peut avoir des trous (bibliothèque retirée).
+    let n = text
+        .lines()
+        .filter_map(|l| {
+            let k = l.trim();
+            (l.starts_with('\t') && !l.starts_with("\t\t") && k.len() > 2 && k.starts_with('"') && k.ends_with('"')).then(|| k.trim_matches('"').parse::<u32>().ok()).flatten()
+        })
+        .max()
+        .map_or(0, |m| m + 1);
     let esc = path.to_string_lossy().replace('\\', "\\\\");
     let entry = format!("\t\"{n}\"\n\t{{\n\t\t\"path\"\t\t\"{esc}\"\n\t\t\"label\"\t\t\"\"\n\t\t\"contentid\"\t\t\"{id}\"\n\t\t\"totalsize\"\t\t\"0\"\n\t\t\"update_clean_bytes_tally\"\t\t\"0\"\n\t\t\"time_last_update_verified\"\t\t\"0\"\n\t\t\"apps\"\n\t\t{{\n\t\t}}\n\t}}\n");
     let cut = text.rfind('}').ok_or("libraryfolders.vdf illisible")?;
     std::fs::write(&list, format!("{}{entry}{}", &text[..cut], &text[cut..])).map_err(|e| e.to_string())
 }
-
 fn write_manifest(lib: &Path, appid: &str, name: &str) -> Result<(), String> {
     let dir = lib.join("steamapps");
     std::fs::create_dir_all(dir.join("common")).map_err(|e| e.to_string())?;
@@ -168,28 +185,55 @@ pub fn request_cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
+/// Une installation (ou son annulation) pilote Steam : arrêt, relance. Une seule à la fois.
+pub fn busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
+struct Busy;
+impl Busy {
+    fn take() -> Self {
+        BUSY.store(true, Ordering::SeqCst);
+        Busy
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Étapes signalées à l'interface pendant `install`.
 pub enum Step {
     /// Steam attend une connexion (fenêtre de Steam affichée).
     Login,
     /// Repli : la fenêtre d'installation de Steam attend une validation.
     Dialog,
+    /// Steam a le jeu dans sa file mais télécharge autre chose d'abord.
+    Queued,
 }
 
 /// Installe un jeu par le client Steam (bloquant, long) : manifeste, relance silencieuse, suivi.
 pub fn install(appid: &str, name: &str, lib: &Path, new_lib: bool, progress: impl Fn(u64, u64), step: impl Fn(Step)) -> Result<(), String> {
+    let _busy = Busy::take();
     CANCEL.store(false, Ordering::SeqCst);
     if installed(appid) {
         return Ok(());
     }
     shutdown();
-    if new_lib && !all_libs().iter().any(|l| l == lib) {
-        add_library(lib)?;
-    }
-    if find(appid).is_none() {
-        write_manifest(lib, appid, name)?;
-    }
+    let prepared = (|| {
+        if new_lib && !all_libs().iter().any(|l| l == lib) {
+            add_library(lib)?;
+        }
+        if find(appid).is_none() {
+            write_manifest(lib, appid, name)?;
+        }
+        Ok::<(), String>(())
+    })();
+    let log_from = log_len();
+    // Steam toujours relancé, même si la préparation a échoué : il ne doit pas rester fermé.
     crate::steam::client_start(true);
+    prepared?;
     // Connexion : déjà mémorisée en général ; sinon la fenêtre de Steam est affichée.
     let t0 = Instant::now();
     let mut asked = false;
@@ -208,7 +252,8 @@ pub fn install(appid: &str, name: &str, lib: &Path, new_lib: bool, progress: imp
         std::thread::sleep(Duration::from_secs(1));
     }
     let started = Instant::now();
-    let (mut last, mut moved, mut dialog) = (u64::MAX, Instant::now(), false);
+    let (mut shown, mut dialog, mut queued) = (0u64, false, false);
+    let (mut gone, mut down) = (None::<Instant>, None::<Instant>);
     // Steam ne met à jour `BytesDownloaded` qu'à la fin et pré-alloue ses fichiers : la progression
     // vient des octets qu'il écrit (`stage`, données décompressées) depuis le début de l'installation.
     let mut base: Option<(u64, u64)> = None;
@@ -217,31 +262,50 @@ pub fn install(appid: &str, name: &str, lib: &Path, new_lib: bool, progress: imp
         if CANCEL.load(Ordering::SeqCst) {
             return Err(cancel(appid));
         }
+        // Steam fermé ou planté en route : relancé (le téléchargement reprend où il en était).
+        if !steam_running() {
+            let t = *down.get_or_insert_with(Instant::now);
+            if t.elapsed() > Duration::from_secs(10) {
+                crate::steam::client_start(true);
+                down = None;
+                base = None;
+            }
+            continue;
+        }
+        down = None;
         let m = find(appid).map(|(_, t)| t);
-        if let Some(t) = &m {
-            let (flags, done, total) = (num(t, "StateFlags"), num(t, "BytesDownloaded"), num(t, "BytesToDownload"));
-            if flags == 4 {
-                return Ok(());
-            }
-            if base.is_none() && total > 0 {
-                base = stage_total(appid).zip(steam_written());
-            }
-            let done = match (base, steam_written()) {
-                (Some((stage, w0)), Some(w)) if stage > 0 => {
-                    let d = w.saturating_sub(w0).min(stage * 99 / 100);
-                    progress(d, stage);
-                    d
+        match &m {
+            Some(t) => {
+                gone = None;
+                let (flags, done, total) = (num(t, "StateFlags"), num(t, "BytesDownloaded"), num(t, "BytesToDownload"));
+                if flags == 4 {
+                    return Ok(());
                 }
-                _ => {
-                    if total > 0 {
-                        progress(done, total);
-                    }
-                    done
+                // Une autre mise à jour Steam en même temps fausserait le compte des octets écrits.
+                let others = downloads().iter().any(|(a, ..)| a != appid);
+                if base.is_none() && total > 0 {
+                    base = stage_total(appid, log_from).zip(steam_written());
                 }
-            };
-            if done != last {
-                last = done;
-                moved = Instant::now();
+                if !queued && total > 0 && others && base.is_none() {
+                    queued = true;
+                    step(Step::Queued);
+                }
+                let d = match (base, steam_written()) {
+                    _ if done > 0 && total > 0 => Some((done, total)),
+                    (Some((stage, w0)), Some(w)) if stage > 0 && !others => Some((w.saturating_sub(w0).min(stage * 99 / 100), stage)),
+                    _ => None,
+                };
+                if let Some((d, n)) = d.filter(|(d, _)| *d >= shown) {
+                    shown = d;
+                    progress(d, n);
+                }
+            }
+            // Manifeste retiré par Steam (jeu non possédé par ce compte, refusé) et rien installé par sa
+            // fenêtre d'installation : échec au bout de 10 min.
+            None => {
+                if gone.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(600) && dialog {
+                    return Err("Steam refuse l'installation (jeu possédé par ce compte Steam ?)".into());
+                }
             }
         }
         // Steam n'a rien entrepris (manifeste ignoré ou retiré) : sa fenêtre d'installation, une fois.
@@ -252,9 +316,6 @@ pub fn install(appid: &str, name: &str, lib: &Path, new_lib: bool, progress: imp
                 let _ = std::process::Command::new(r.join("steam.exe")).arg(format!("steam://install/{appid}")).spawn();
             }
             step(Step::Dialog);
-        }
-        if moved.elapsed() > Duration::from_secs(1800) {
-            return Err("Steam ne télécharge pas le jeu (voir la fenêtre de Steam)".into());
         }
     }
 }
@@ -277,29 +338,34 @@ fn cancel(appid: &str) -> String {
 /// Confie à Steam un jeu installé par SteamCMD : son dossier rejoint une bibliothèque Steam du même
 /// disque (créée au besoin), avec son manifeste ; Steam le reprend à son prochain démarrage.
 pub fn adopt(appid: &str, game_dir: &Path, manifest: &Path) -> Result<(), String> {
+    let _busy = Busy::take();
     let text = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
     let installdir = get(&text, "installdir").filter(|d| !d.is_empty() && !d.contains(['\\', '/', ':'])).ok_or("manifeste incomplet")?;
     let drive = drive_of(game_dir);
     shutdown();
-    let lib = match all_libs().into_iter().find(|l| drive_of(l).eq_ignore_ascii_case(&drive)) {
-        Some(l) => l,
-        None => {
-            let l = PathBuf::from(&drive).join("SteamLibrary");
-            add_library(&l)?;
-            l
+    let r = (|| {
+        let lib = match all_libs().into_iter().find(|l| drive_of(l).eq_ignore_ascii_case(&drive)) {
+            Some(l) => l,
+            None => {
+                let l = PathBuf::from(&drive).join("SteamLibrary");
+                add_library(&l)?;
+                l
+            }
+        };
+        let target = lib.join("steamapps").join("common").join(&installdir);
+        if target.exists() {
+            return Err("un dossier de ce nom existe déjà dans la bibliothèque Steam".into());
         }
-    };
-    let target = lib.join("steamapps").join("common").join(&installdir);
-    if target.exists() {
-        return Err("un dossier de ce nom existe déjà dans la bibliothèque Steam".into());
-    }
-    std::fs::create_dir_all(target.parent().unwrap_or(&lib)).map_err(|e| e.to_string())?;
-    std::fs::rename(game_dir, &target).map_err(|e| e.to_string())?;
-    // Dossier propre à SteamCMD (autre disque) : son sous-dossier `steamapps` part avec le jeu.
-    let _ = std::fs::remove_dir_all(target.join("steamapps"));
-    let _ = std::fs::remove_file(target.join("steam_appid.txt"));
-    std::fs::write(manifest_in(&lib, appid), text).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(manifest);
+        std::fs::create_dir_all(target.parent().unwrap_or(&lib)).map_err(|e| e.to_string())?;
+        std::fs::rename(game_dir, &target).map_err(|e| e.to_string())?;
+        // Dossier propre à SteamCMD (autre disque) : son sous-dossier `steamapps` part avec le jeu.
+        let _ = std::fs::remove_dir_all(target.join("steamapps"));
+        let _ = std::fs::remove_file(target.join("steam_appid.txt"));
+        std::fs::write(manifest_in(&lib, appid), &text).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(manifest);
+        Ok(())
+    })();
+    // Relancé dans tous les cas, échec compris.
     crate::steam::client_start(true);
-    Ok(())
+    r
 }

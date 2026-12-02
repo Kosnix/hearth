@@ -2,12 +2,9 @@
 //! fiable y compris en Bluetooth (où `RawGameController::TryGetBatteryReport` ment souvent) et couleur
 //! du bandeau lumineux. Offsets du protocole tirés du pilote noyau Linux `hid-playstation.c`
 //! (GPL-2.0-or-later, documentation du format uniquement, aucun code repris) :
-//! - Entrée USB (report 0x01, 64 o) et Bluetooth (report 0x31, 78 o) : octet de statut batterie au
-//!   même offset 53 dans les deux cas (bits 0-3 capacité, bits 4-7 état de charge) — contrairement à
-//!   ce qu'on supposait au départ (en-tête Bluetooth décalant de 2 octets), vérifié en comparant au
-//!   pourcentage réel (manette branchée, 100 % affiché par l'appli PlayStation Accessories) : l'octet
-//!   lu jusqu'ici (55) était stable mais faux (toujours « 0x10 », jamais corrélé à la vraie charge),
-//!   l'octet 53 colle exactement (nibble haut 0x2 = pleine/chargée).
+//! - Entrée USB (report 0x01, 64 o) : octet de statut batterie 53 (bits 0-3 capacité, bits 4-7 état
+//!   de charge), vérifié manette branchée. Bluetooth (report 0x31, 78 o) : un octet de séquence en
+//!   plus avant l'état, donc octet 54.
 //! - Sortie USB (report 0x02, 63 o) / Bluetooth (report 0x31, 78 o, CRC32 final amorcé par l'octet
 //!   0xA2) : bandeau lumineux activé par le bit 2 de `valid_flag1`, couleur aux octets 45/46/47 (USB)
 //!   ou 47/48/49 (Bluetooth).
@@ -47,8 +44,12 @@ pub fn battery() -> Option<(u32, bool)> {
     let dev = open()?;
     let mut buf = [0u8; 78];
     let n = dev.read_timeout(&mut buf, 200).ok()?;
+    // Octet 52 de l'état de la manette, qui commence après l'identifiant du rapport (USB) ou après
+    // l'identifiant et un octet de séquence (Bluetooth) : 53 en USB, 54 en Bluetooth (l'octet 53
+    // y vaut 0, d'où des « 5 % » permanents en Bluetooth).
     let status = match (n, buf[0]) {
-        (64, 0x01) | (78, 0x31) => buf[53],
+        (64, 0x01) => buf[53],
+        (78, 0x31) => buf[54],
         _ => return None,
     };
     let capacity = (status & 0x0F) as u32;

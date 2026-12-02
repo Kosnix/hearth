@@ -48,6 +48,16 @@ fn days_since(last: u64) -> u64 {
     (day(now()) - day(last)).max(0) as u64
 }
 
+/// Jeu lancé : il passe en tête de Jeux tout de suite, même si sa fin n'est jamais vue (Hearth
+/// relancé pendant la partie, jeu parti par Big Picture, fenêtre jamais repérée).
+pub fn touch(key: &str) {
+    let mut m = load();
+    m.entry(key.to_string()).or_default().last = now();
+    if let Ok(s) = serde_json::to_string(&m) {
+        crate::prefs::write_atomic(&file(), &s);
+    }
+}
+
 /// Ajoute une session de jeu terminée.
 pub fn record(key: &str, secs: u64) {
     let mut m = load();
