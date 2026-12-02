@@ -11,6 +11,7 @@ mod http;
 mod reg;
 mod steam;
 pub mod steamcmd;
+pub mod steamclient;
 
 pub mod account;
 pub mod qr;

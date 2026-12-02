@@ -180,11 +180,6 @@ impl Shell {
         if self.ui.get_zone() == 3 && self.ui.get_cat() == 12 {
             self.open_cat(12);
         }
-        if store == "Steam" && self.scmd_user().is_none() {
-            // Étape 2 : identifiants de téléchargement (SteamCMD), une seule fois, dans la foulée.
-            self.push_notif("Steam", &tr("Étape 2 : identifiant Steam pour télécharger les jeux"));
-            self.scmd_begin(None);
-        }
         if store == "Epic Games" {
             self.epic_prepare();
         }
@@ -193,9 +188,6 @@ impl Shell {
 
     pub fn logout(&self, store: &str) {
         account::logout(store);
-        if store == "Steam" {
-            crate::i18n::set_pref(&crate::scmd::user_key(), "");
-        }
         if store == "Epic Games" {
             std::thread::spawn(stores::epiccmd::logout);
         }

@@ -10,7 +10,7 @@ use crate::{http, reg, Art, Game, Launch, Offer, Store};
 pub struct Steam;
 
 /// Paires `"clé" "valeur"` d'un fichier VDF/ACF (suffisant pour libraryfolders et appmanifest).
-fn pairs(text: &str) -> Vec<(String, String)> {
+pub(crate) fn pairs(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| {
             let parts: Vec<&str> = l.split('"').collect();
@@ -20,7 +20,7 @@ fn pairs(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn root() -> Option<PathBuf> {
+pub(crate) fn root() -> Option<PathBuf> {
     // HKCU n'existe qu'après le premier lancement de Steam : on se rabat sur l'installation système.
     reg::string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
         .filter(|p| !p.is_empty())
@@ -34,7 +34,7 @@ pub fn root_dir() -> Option<PathBuf> {
     root()
 }
 
-fn libraries(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn libraries(root: &Path) -> Vec<PathBuf> {
     let mut v = vec![root.to_path_buf()];
     if let Ok(t) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
         for (k, val) in pairs(&t) {
@@ -242,7 +242,7 @@ pub fn client_shutdown() {
     }
 }
 
-fn steam_running() -> bool {
+pub(crate) fn steam_running() -> bool {
     std::process::Command::new("tasklist")
         .args(["/fi", "imagename eq steam.exe", "/nh"])
         .creation_flags(0x0800_0000)

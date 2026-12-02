@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use slint::Model;
-use stores::steamcmd::{self, Login, Pending};
+use stores::{steamclient, steamcmd};
 
 use crate::i18n::{self, tr};
 use crate::{with_shell, DlRow, Shell};
@@ -32,116 +32,26 @@ pub struct Dl {
     pub eta: Option<u64>,
     pub t: Option<std::time::Instant>,
     pub state: DlState,
+    /// Jeu Steam : bibliothèque choisie, et s'il faut la créer.
+    pub lib: Option<(std::path::PathBuf, bool)>,
 }
 
 /// Action d'une ligne de l'écran Téléchargements.
 #[derive(Clone)]
 pub enum RowAct {
     Search,
-    UpdateAll,
     Item(String),
-    Outdated(String),
+    /// Téléchargement fait par Steam lui-même : affiché seulement.
+    Info,
     /// Mises à jour de Windows : installer (ou relancer la recherche).
     Windows,
     WinReboot,
 }
 
 impl Shell {
-    pub fn scmd_user(&self) -> Option<String> {
-        i18n::pref(&user_key())
-    }
-
     /// Le jeu a-t-il été installé par SteamCMD ?
     pub fn is_scmd_game(&self, exe: &str) -> bool {
         !exe.is_empty() && steamcmd::owns_path(std::path::Path::new(exe))
-    }
-
-    fn scmd_keyboard(&self, stage: u8, title: &str) {
-        self.scmd_stage.set(stage);
-        self.settings.kb_open("");
-        self.kb_refresh();
-        self.ui.set_kbx(0);
-        self.ui.set_kby(0);
-        self.ui.set_kb_title(tr(title).into());
-        self.ui.set_zone(4);
-    }
-
-    /// Début de la connexion (identifiant puis mot de passe, puis code Steam Guard si besoin).
-    pub fn scmd_begin(&self, pending: Option<String>) {
-        *self.scmd_pending.borrow_mut() = pending;
-        self.scmd_keyboard(1, "Identifiant Steam");
-    }
-
-    /// Clavier fermé sans valider pendant la connexion.
-    pub fn scmd_cancel(&self) {
-        self.scmd_stage.set(0);
-        *self.scmd_pass.borrow_mut() = String::new();
-        *self.scmd_pending.borrow_mut() = None;
-        if let Some(p) = self.scmd_proc.borrow_mut().take() {
-            steamcmd::abandon(p);
-        }
-    }
-
-    /// Texte validé au clavier virtuel pendant la connexion.
-    pub fn scmd_text(&self, text: String) {
-        match self.scmd_stage.get() {
-            1 => {
-                *self.scmd_user_tmp.borrow_mut() = text.trim().to_string();
-                self.scmd_keyboard(2, "Mot de passe Steam");
-            }
-            2 => {
-                *self.scmd_pass.borrow_mut() = text;
-                self.scmd_keyboard(4, "Code Steam Guard de l'application Steam (vide : validation sur le téléphone)");
-            }
-            4 => {
-                self.ui.set_zone(0);
-                self.scmd_stage.set(0);
-                let user = self.scmd_user_tmp.borrow().clone();
-                let pass = std::mem::take(&mut *self.scmd_pass.borrow_mut());
-                let code = Some(text.trim().to_string()).filter(|c| !c.is_empty());
-                self.push_notif("Steam", &tr("Connexion à Steam… (si besoin, validez sur votre téléphone, 1 minute)"));
-                std::thread::spawn(move || {
-                    let (r, p) = steamcmd::login(&user, &pass, code.as_deref());
-                    let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.scmd_login_done(user, r, p)));
-                });
-            }
-            _ => {
-                self.ui.set_zone(0);
-                self.scmd_stage.set(0);
-                let user = self.scmd_user_tmp.borrow().clone();
-                let Some(p) = self.scmd_proc.borrow_mut().take() else { return };
-                self.push_notif("Steam", &tr("Vérification du code…"));
-                let code = text.trim().to_string();
-                std::thread::spawn(move || {
-                    let r = steamcmd::submit_code(p, &code);
-                    let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.scmd_login_done(user, r, None)));
-                });
-            }
-        }
-    }
-
-    fn scmd_login_done(&self, user: String, r: Login, proc: Option<Pending>) {
-        match r {
-            Login::Ok => {
-                i18n::set_pref(&user_key(), &user);
-                self.push_notif("Steam", &format!("{} {user}", tr("Connecté à Steam :")));
-                if self.ui.get_zone() == 3 && self.ui.get_cat() == 12 {
-                    self.open_cat(12);
-                }
-                if let Some(id) = self.scmd_pending.borrow_mut().take() {
-                    self.steam_install(&id);
-                }
-                self.check_updates(false);
-            }
-            Login::NeedCode => {
-                *self.scmd_proc.borrow_mut() = proc;
-                self.push_notif("Steam", &tr("Saisissez le code Steam Guard (ou validez sur votre téléphone)"));
-                self.scmd_keyboard(3, "Code Steam Guard, ou Valider (vide) si approuvé sur le téléphone");
-            }
-            Login::Failed(e) => {
-                self.push_notif("Steam", &format!("{} : {e}", tr("Connexion refusée")));
-            }
-        }
     }
 
     fn name_of(&self, appid: &str) -> String {
@@ -151,109 +61,100 @@ impl Shell {
         self.games.borrow().iter().find(|g| appid_of(&g.id) == Some(appid)).map(|g| g.name.clone()).unwrap_or_else(|| appid.to_string())
     }
 
-    /// Met un jeu Steam dans la file de téléchargement (connexion demandée au besoin).
+    /// Installe un jeu Steam par le client Steam : taille lue d'avance, choix de la bibliothèque, file.
     pub fn steam_install(&self, game_id: &str) {
         let Some(appid) = appid_of(game_id).map(String::from) else { return };
-        let Some(user) = self.scmd_user() else {
-            self.scmd_begin(Some(game_id.to_string()));
-            return;
-        };
-        // Mise à jour, ou déjà dans la file : il reste où il est.
-        if steamcmd::is_installed(&appid) || self.dl.borrow().iter().any(|d| d.appid == appid && matches!(d.state, DlState::Queued | DlState::Active)) {
-            self.steam_queue(game_id, true);
+        if !steamclient::available() {
+            self.push_notif("Steam", &tr("Installez le client Steam (Réglages > Comptes) pour installer les jeux Steam"));
             return;
         }
-        // Nouvelle installation : taille du jeu (SteamCMD, quelques secondes), puis choix du disque.
+        if self.dl.borrow().iter().any(|d| d.appid == appid && matches!(d.state, DlState::Queued | DlState::Active)) {
+            self.push_notif(&tr("Téléchargements"), &tr("Déjà dans la file"));
+            return;
+        }
+        // Taille du jeu (SteamCMD anonyme, sans compte, quelques secondes), puis choix de la bibliothèque.
         self.push_notif(&self.name_of(&appid), &tr("Calcul de la place nécessaire…"));
         let id = game_id.to_string();
         std::thread::spawn(move || {
-            let size = steamcmd::app_size(&user, &appid);
-            let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.steam_pick_disk(&id, size)));
+            let size = steamcmd::app_size(&appid);
+            let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.steam_pick_lib(&id, size)));
         });
     }
 
-    /// Disques où installer : choix proposé s'il y en a plusieurs ; refus si la place manque.
-    fn steam_pick_disk(&self, game_id: &str, size: Option<u64>) {
+    /// Bibliothèques Steam où installer (existantes, ou à créer sur un autre disque) ; refus si la place manque.
+    fn steam_pick_lib(&self, game_id: &str, size: Option<u64>) {
         let Some(appid) = appid_of(game_id).map(String::from) else { return };
         let name = self.name_of(&appid);
-        let home = steamcmd::dir().to_string_lossy().chars().take(3).collect::<String>().to_uppercase();
-        let disks: Vec<system::storage::Drive> = system::storage::drives().into_iter().filter(|d| !d.removable).collect();
-        let fits = |d: &system::storage::Drive| size.is_none_or(|n| d.free > n + n / 20 + 1_000_000_000);
-        let go = |b: u64| format!("{:.1} Go", b as f64 / 1e9).replace('.', ",");
+        let drives: Vec<(String, u64)> = system::storage::drives().into_iter().filter(|d| !d.removable).map(|d| (d.name, d.free)).collect();
+        let libs = steamclient::libs(&drives);
+        let fits = |l: &steamclient::Lib| size.is_none_or(|n| l.free > n + n / 20 + 1_000_000_000);
+        let go = |b: u64| format!("{:.1} Go", b as f64 / 1e9).replace('.', i18n::decimal_sep());
         let need = size.map(|n| format!(" ({} {})", tr("environ"), go(n))).unwrap_or_default();
-        if disks.len() <= 1 {
-            if let Some(d) = disks.first().filter(|d| !fits(d)) {
-                self.push_notif(&name, &format!("{}{need} : {} {}", tr("Espace disque insuffisant"), go(d.free), tr("libres")));
+        if libs.len() == 1 {
+            let l = &libs[0];
+            if !fits(l) {
+                self.push_notif(&name, &format!("{}{need} : {} {}", tr("Espace disque insuffisant"), go(l.free), tr("libres")));
                 return;
             }
-            steamcmd::set_location(&appid, None);
-            self.steam_queue(game_id, true);
+            self.steam_queue(&appid, Some((l.path.clone(), l.new)));
             return;
         }
-        let mut items: Vec<(String, crate::menus::Act)> = disks
+        let mut items: Vec<(String, crate::menus::Act)> = libs
             .iter()
-            .map(|d| {
-                let mut label = format!("{} — {} {}", d.name.trim_end_matches('\\'), go(d.free), tr("libres"));
-                if !fits(d) {
+            .map(|l| {
+                let drive = l.path.to_string_lossy().chars().take(2).collect::<String>().to_uppercase();
+                let place = format!("{} {drive}", tr(if l.new { "Nouveau dossier sur" } else { "Bibliothèque Steam sur" }));
+                let mut label = format!("{place} — {} {}", go(l.free), tr("libres"));
+                if !fits(l) {
                     label = format!("{label} ({})", tr("place insuffisante"));
                 }
-                let target = (!d.name.eq_ignore_ascii_case(&home)).then(|| d.name.clone());
-                (label, crate::menus::Act::InstallOn(game_id.to_string(), target, fits(d)))
+                (label, crate::menus::Act::InstallOn(game_id.to_string(), l.path.to_string_lossy().into_owned(), l.new, fits(l)))
             })
             .collect();
         items.push((tr("Annuler"), crate::menus::Act::Cancel));
-        self.menu_show(format!("{} {name}{need} {}", tr("Installer"), tr("sur :")), items);
+        // Titre court (le nom du jeu, parfois long, le couperait) : le jeu vient d'être choisi.
+        self.menu_show(format!("{}{need}", tr("Où installer ?")), items);
     }
 
-    /// Disque choisi (`None` : celui de Hearth).
-    pub fn steam_install_on(&self, game_id: &str, drive: Option<String>, fits: bool) {
+    /// Bibliothèque choisie dans le menu.
+    pub fn steam_install_on(&self, game_id: &str, lib: String, new: bool, fits: bool) {
         let Some(appid) = appid_of(game_id).map(String::from) else { return };
         if !fits {
             self.push_notif(&self.name_of(&appid), &tr("Espace disque insuffisant : choisissez un autre disque ou libérez de la place"));
             return;
         }
-        steamcmd::set_location(&appid, drive.map(|d| steamcmd::location_on(&d, &appid)));
-        self.steam_queue(game_id, true);
+        self.steam_queue(&appid, Some((std::path::PathBuf::from(lib), new)));
     }
 
-    /// `notify` faux : ajout groupé (« Tout mettre à jour »), une seule notification pour l'ensemble.
-    fn steam_queue(&self, game_id: &str, notify: bool) {
-        let Some(appid) = appid_of(game_id).map(String::from) else { return };
-        if self.scmd_user().is_none() {
-            self.scmd_begin(Some(game_id.to_string()));
-            return;
-        }
-        if self.dl.borrow().iter().any(|d| d.appid == appid && matches!(d.state, DlState::Queued | DlState::Active)) {
-            if notify {
-                self.push_notif(&tr("Téléchargements"), &tr("Déjà dans la file"));
-            }
-            return;
-        }
+    fn steam_queue(&self, appid: &str, lib: Option<(std::path::PathBuf, bool)>) {
         self.dl.borrow_mut().retain(|d| d.appid != appid);
-        let name = self.name_of(&appid);
-        self.dl.borrow_mut().push(Dl { appid, name: name.clone(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued });
-        if notify {
-            self.push_notif(&tr("Téléchargements"), &format!("{name} : {}", tr("ajouté à la file")));
-        }
+        let name = self.name_of(appid);
+        self.dl.borrow_mut().push(Dl { appid: appid.to_string(), name: name.clone(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued, lib });
+        self.push_notif(&tr("Téléchargements"), &format!("{name} : {}", tr("ajouté à la file")));
         self.dl_next();
         self.dl_refresh();
     }
 
-    /// Lance le prochain téléchargement de la file (un seul à la fois).
-    fn dl_next(&self) {
+    /// Un jeu Steam est-il ouvert (Big Picture compris) ? Relancer Steam le fermerait.
+    fn steam_busy(&self) -> bool {
+        self.bigpic_active() || self.ext_game.borrow().as_ref().is_some_and(|e| self.games.borrow().get(e.tile).is_some_and(|g| g.store == "Steam"))
+            || self.running.borrow().iter().any(|r| self.games.borrow().get(r.tile).is_some_and(|g| g.store == "Steam"))
+    }
+
+    /// Lance le prochain téléchargement de la file (un seul à la fois). Rappelé chaque seconde : une
+    /// installation Steam attend qu'aucun jeu Steam ne soit ouvert.
+    pub fn dl_next(&self) {
         if self.dl.borrow().iter().any(|d| d.state == DlState::Active) {
             return;
         }
+        let steam_busy = self.steam_busy();
         let next = {
             let mut dl = self.dl.borrow_mut();
-            let Some(d) = dl.iter_mut().find(|d| d.state == DlState::Queued) else { return };
-            // Steam exige une session SteamCMD ; Epic utilise Legendary (session de Hearth).
-            if !d.appid.starts_with("epic:") && self.scmd_user().is_none() {
-                return;
-            }
+            let Some(d) = dl.iter_mut().find(|d| d.state == DlState::Queued && (d.appid.starts_with("epic:") || !steam_busy)) else { return };
             d.state = DlState::Active;
-            d.appid.clone()
+            (d.appid.clone(), d.name.clone(), d.lib.clone())
         };
+        let (next, name, lib) = next;
         let pid = self.dl_pid.clone();
         if let Some(app) = next.strip_prefix("epic:").map(String::from) {
             std::thread::spawn(move || {
@@ -266,14 +167,70 @@ impl Shell {
             });
             return;
         }
-        let Some(user) = self.scmd_user() else { return };
+        let Some((lib, new)) = lib else { return };
         std::thread::spawn(move || {
-            let id = next.clone();
-            let r = steamcmd::install(&user, &next, &pid, move |done, total| {
-                let id = id.clone();
-                let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.dl_progress(&id, done, total)));
-            });
+            let (id, id2) = (next.clone(), next.clone());
+            let r = steamclient::install(
+                &next,
+                &name,
+                &lib,
+                new,
+                move |done, total| {
+                    let id = id.clone();
+                    let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.dl_progress(&id, done as f64, total as f64)));
+                },
+                move |step| {
+                    let name = id2.clone();
+                    let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.steam_step(&name, step)));
+                },
+            );
             let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.dl_done(&next, r)));
+        });
+    }
+
+    /// « Confier à Steam » : le jeu installé par SteamCMD rejoint une bibliothèque Steam du même disque.
+    pub fn give_to_steam(&self, game_id: &str) {
+        let Some(appid) = appid_of(game_id).map(String::from) else { return };
+        let name = self.name_of(&appid);
+        if self.steam_busy() {
+            self.push_notif(&name, &tr("Fermez d'abord le jeu Steam en cours"));
+            return;
+        }
+        let Some((dir, manifest)) = steamcmd::game_paths(&appid) else {
+            self.push_notif(&name, &tr("Jeu introuvable"));
+            return;
+        };
+        self.push_notif(&name, &tr("Transfert vers Steam…"));
+        std::thread::spawn(move || {
+            let r = steamclient::adopt(&appid, &dir, &manifest);
+            if r.is_ok() {
+                steamcmd::forget(&appid);
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_shell(|s| {
+                    match r {
+                        Ok(()) => s.push_notif(&name, &tr("Confié à Steam : il se lance et se met à jour par Steam")),
+                        Err(e) => s.push_notif(&name, &format!("{} ({e})", tr("Transfert impossible"))),
+                    }
+                    s.poll_installed();
+                })
+            });
+        });
+    }
+
+    /// Steam attend une action : la fenêtre concernée est amenée devant la console.
+    fn steam_step(&self, appid: &str, step: steamclient::Step) {
+        let msg = match step {
+            steamclient::Step::Login => {
+                // Fenêtre réduite une fois connecté (pas la fenêtre d'installation : elle attend une validation).
+                self.steam_keep(900);
+                "Connectez-vous dans la fenêtre Steam (une seule fois) : l'installation continuera"
+            }
+            steamclient::Step::Dialog => "Validez l'installation dans la fenêtre de Steam",
+        };
+        self.push_notif(&self.name_of(appid), &tr(msg));
+        slint::Timer::single_shot(Duration::from_millis(1500), || {
+            wm::focus_window_of(&["steamwebhelper.exe", "steam.exe"]);
         });
     }
 
@@ -318,7 +275,7 @@ impl Shell {
             return;
         }
         self.dl.borrow_mut().retain(|d| d.appid != key);
-        self.dl.borrow_mut().push(Dl { appid: key, name: title.clone(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued });
+        self.dl.borrow_mut().push(Dl { appid: key, name: title.clone(), pct: 0.0, done: 0.0, total: 0.0, speed: 0.0, eta: None, t: None, state: DlState::Queued, lib: None });
         self.push_notif(&tr("Téléchargements"), &format!("{title} : {}", tr("ajouté à la file")));
         self.dl_next();
         self.dl_refresh();
@@ -369,16 +326,10 @@ impl Shell {
             }
             match &r {
                 Ok(()) => self.push_notif(&tr("Téléchargements"), &format!("{name} : {}", tr("installé"))),
-                Err(e) => {
-                    self.push_notif(&tr("Téléchargements"), &format!("{name} : {} ({e})", tr("échec")));
-                    if !appid.starts_with("epic:") && (e.contains("connexion requise") || e.contains("mot de passe")) {
-                        self.scmd_begin(Some(format!("steam-{appid}")));
-                    }
-                }
+                Err(e) => self.push_notif(&tr("Téléchargements"), &format!("{name} : {} ({e})", tr("échec"))),
             }
         }
         if r.is_ok() {
-            self.updates.borrow_mut().retain(|a| a != appid);
             self.poll_installed();
         } else {
             // Échec : le jeu reste à installer, sa tuile doit repasser de Jeux (anneau de progression) à Bibliothèque.
@@ -388,86 +339,9 @@ impl Shell {
         self.dl_refresh();
     }
 
-    /// Cherche les mises à jour des jeux installés par SteamCMD (en tâche de fond).
+    /// « Rechercher les mises à jour » : celles de Windows. Steam et Epic mettent leurs jeux à jour eux-mêmes.
     pub fn check_updates(&self, manual: bool) {
         self.wu_check(manual);
-        let Some(user) = self.scmd_user() else {
-            if manual {
-                self.push_notif(&tr("Téléchargements"), &tr("Connectez-vous à Steam (Réglages > Comptes) pour gérer les mises à jour"));
-            }
-            return;
-        };
-        let ids = steamcmd::installed_ids();
-        if ids.is_empty() {
-            if manual {
-                self.push_notif(&tr("Téléchargements"), &tr("Aucun jeu installé par Hearth à mettre à jour"));
-            }
-            return;
-        }
-        if manual {
-            self.push_notif(&tr("Téléchargements"), &tr("Recherche des mises à jour…"));
-        }
-        std::thread::spawn(move || {
-            let latest = steamcmd::latest_builds(&user, &ids);
-            let old: Vec<String> = ids
-                .into_iter()
-                .filter(|id| match (steamcmd::local_build(id), latest.get(id)) {
-                    (Some(l), Some(n)) => &l != n,
-                    _ => false,
-                })
-                .collect();
-            // Aucune version lue alors qu'il y a des jeux : la recherche a échoué (réseau, session).
-            let failed = latest.is_empty();
-            let _ = slint::invoke_from_event_loop(move || with_shell(|s| s.updates_found(old, manual, failed)));
-        });
-    }
-
-    fn updates_found(&self, old: Vec<String>, manual: bool, failed: bool) {
-        if failed {
-            if manual {
-                self.push_notif(&tr("Téléchargements"), &tr("Recherche des mises à jour impossible (réseau ou connexion Steam)"));
-            }
-            return;
-        }
-        let fresh = old.iter().filter(|a| !self.updates.borrow().contains(a)).count();
-        *self.updates.borrow_mut() = old.clone();
-        if manual && old.is_empty() {
-            self.push_notif(&tr("Téléchargements"), &tr("Tous les jeux sont à jour"));
-        } else if fresh > 0 {
-            self.push_notif(&tr("Téléchargements"), &format!("{fresh} {}", tr("mise(s) à jour disponible(s)")));
-        }
-        self.dl_refresh();
-    }
-
-    /// Un appid de mise à jour qui ne correspond plus à un jeu SteamCMD installé (désinstallé, y compris
-    /// via le client Steam directement, hors de Hearth) ne doit pas rester proposé — notification,
-    /// écran Téléchargements — jusqu'à la prochaine recherche programmée (jusqu'à 6 h).
-    pub fn prune_updates(&self) {
-        let known: std::collections::HashSet<String> =
-            self.games.borrow().iter().filter(|g| self.is_scmd_game(&g.exe)).filter_map(|g| appid_of(&g.id).map(String::from)).collect();
-        let had = self.updates.borrow().len();
-        self.updates.borrow_mut().retain(|a| known.contains(a));
-        self.prompted.borrow_mut().retain(|a| known.contains(a));
-        if self.updates.borrow().len() != had {
-            self.dl_refresh();
-        }
-    }
-
-    /// Appelé chaque seconde : propose une mise à jour quand la console est libre (pas en jeu, pas dans un menu).
-    pub fn maybe_prompt_update(&self) {
-        if self.updates.borrow().is_empty() || !matches!(self.ui.get_zone(), 0 | 1) || !self.running.borrow().is_empty() {
-            return;
-        }
-        if !wm::find_window(crate::MAIN_TITLE).is_some_and(|h| h == wm::foreground()) {
-            return;
-        }
-        let busy = |a: &String| self.dl.borrow().iter().any(|d| d.appid == *a && matches!(d.state, DlState::Queued | DlState::Active));
-        let Some(appid) = self.updates.borrow().iter().find(|a| !self.prompted.borrow().contains(*a) && !busy(a)).cloned() else { return };
-        self.prompted.borrow_mut().insert(appid.clone());
-        let gid = self.games.borrow().iter().position(|g| appid_of(&g.id) == Some(appid.as_str()) && self.is_scmd_game(&g.exe));
-        if let Some(gid) = gid {
-            self.update_menu(gid);
-        }
     }
 
     /// Première recherche 90 s après le démarrage.
@@ -475,19 +349,30 @@ impl Shell {
         slint::Timer::single_shot(Duration::from_secs(90), || with_shell(|s| s.check_updates(false)));
     }
 
+    /// Appelé chaque seconde : file d'attente, et téléchargements faits par Steam lui-même (mises à
+    /// jour) relus toutes les 3 s pour l'écran Téléchargements.
+    pub fn dl_tick(&self) {
+        self.dl_next();
+        let n = self.dl_tick_n.get().wrapping_add(1);
+        self.dl_tick_n.set(n);
+        if n % 3 == 0 {
+            let live: Vec<(String, String, u64, u64)> = steamclient::downloads().into_iter().filter(|(a, ..)| !self.dl.borrow().iter().any(|d| d.appid == *a)).collect();
+            if live != *self.steam_live.borrow() {
+                *self.steam_live.borrow_mut() = live;
+                self.dl_refresh();
+            }
+        }
+    }
+
     // --- Écran Téléchargements ---
 
     /// Reconstruit les lignes de l'écran et le badge de la barre du haut.
     pub fn dl_refresh(&self) {
         let dl = self.dl.borrow().clone();
-        let busy = |a: &String| dl.iter().any(|d| d.appid == *a && matches!(d.state, DlState::Queued | DlState::Active));
-        let outdated: Vec<String> = self.updates.borrow().iter().filter(|a| !busy(a)).cloned().collect();
+        let live = self.steam_live.borrow().clone();
         let mut rows: Vec<(DlRow, RowAct)> = vec![];
         let row = |name: String, status: String, pct: i32, kind: i32| DlRow { name: name.into(), status: status.into(), pct, kind, cancel: false };
         rows.push((row(tr("Rechercher les mises à jour"), String::new(), -1, 3), RowAct::Search));
-        if outdated.len() > 1 {
-            rows.push((row(format!("{} ({})", tr("Tout mettre à jour"), outdated.len()), String::new(), -1, 3), RowAct::UpdateAll));
-        }
         if let Some(pct) = self.hearth_dl_pct() {
             rows.push((row("Hearth".into(), format!("{pct:.0} %"), pct as i32, 0), RowAct::Item("hearth-update".into())));
         }
@@ -499,8 +384,9 @@ impl Shell {
             r.cancel = true;
             rows.push((r, RowAct::Item(d.appid.clone())));
         }
-        for a in &outdated {
-            rows.push((row(self.name_of(a), tr("Mise à jour disponible"), -1, 1), RowAct::Outdated(a.clone())));
+        for (_, name, done, total) in &live {
+            let pct = (*done as f64 / (*total).max(1) as f64 * 100.0) as i32;
+            rows.push((row(name.clone(), format!("{} · {pct} %", tr("Mise à jour par Steam")), pct, 0), RowAct::Info));
         }
         for d in dl.iter().filter(|d| matches!(d.state, DlState::Done | DlState::Failed(_))) {
             let status = match &d.state {
@@ -510,12 +396,11 @@ impl Shell {
             let kind = if matches!(d.state, DlState::Failed(_)) { 4 } else { 2 };
             rows.push((row(d.name.clone(), status, -1, kind), RowAct::Item(d.appid.clone())));
         }
-        let badge = dl.iter().filter(|d| matches!(d.state, DlState::Active | DlState::Queued)).count() + outdated.len() + wu_badge;
+        let badge = dl.iter().filter(|d| matches!(d.state, DlState::Active | DlState::Queued)).count() + live.len() + wu_badge;
         self.ui.set_dl_badge(badge as i32);
         self.ui.set_dl_done(dl.iter().any(|d| matches!(d.state, DlState::Done | DlState::Failed(_))));
-        // Espace libre du disque où vont les jeux installés par Hearth.
-        let root = steamcmd::dir().to_string_lossy().chars().take(3).collect::<String>().to_uppercase();
-        let free = system::storage::drives().into_iter().find(|d| d.name.eq_ignore_ascii_case(&root)).map(|d| format!("{} {} {}", d.free / 1_000_000_000, tr("Go libres sur"), root.trim_end_matches('\\')));
+        // Espace libre du disque système (Windows, Steam par défaut).
+        let free = system::storage::drives().into_iter().find(|d| d.name.eq_ignore_ascii_case("C:\\")).map(|d| format!("{} {} C:", d.free / 1_000_000_000, tr("Go libres sur")));
         self.ui.set_dl_free(free.unwrap_or_default().into());
         *self.dl_acts.borrow_mut() = rows.iter().map(|(_, a)| a.clone()).collect();
         self.dl_rows.set_vec(rows.into_iter().map(|(r, _)| r).collect::<Vec<_>>());
@@ -531,18 +416,7 @@ impl Shell {
             RowAct::Search => self.check_updates(true),
             RowAct::Windows => self.wu_pick(false),
             RowAct::WinReboot => self.wu_pick(true),
-            RowAct::UpdateAll => {
-                let all = self.updates.borrow().clone();
-                let n = all.len();
-                for a in all {
-                    self.steam_queue(&format!("steam-{a}"), false);
-                }
-                // Une seule notification pour le lot (pas une par jeu).
-                if self.scmd_user().is_some() {
-                    self.push_notif(&tr("Téléchargements"), &tr("{n} mises à jour ajoutées à la file").replace("{n}", &n.to_string()));
-                }
-            }
-            RowAct::Outdated(a) => self.steam_install(&format!("steam-{a}")),
+            RowAct::Info => {}
             RowAct::Item(a) => {
                 let busy = self.dl.borrow().iter().any(|d| d.appid == a && matches!(d.state, DlState::Active | DlState::Queued));
                 if busy {
@@ -667,14 +541,6 @@ impl Shell {
     }
 }
 
-/// Clé de l'identifiant SteamCMD dans settings.json : une par profil.
-pub fn user_key() -> String {
-    match std::env::var("HEARTH_PROFILE_ID").ok().filter(|p| p != "default" && !p.is_empty()) {
-        Some(p) => format!("steamcmd_user_{p}"),
-        None => "steamcmd_user".into(),
-    }
-}
-
 impl Shell {
     /// Demande confirmation avant d'annuler un téléchargement (bouton Annuler de la ligne).
     pub fn dl_cancel_ask(&self, i: usize) {
@@ -717,7 +583,8 @@ impl Shell {
             if a.starts_with("epic:") {
                 stores::epiccmd::cancel(self.dl_pid.load(Ordering::SeqCst));
             } else {
-                steamcmd::cancel(self.dl_pid.load(Ordering::SeqCst));
+                // Steam est arrêté, le jeu retiré, puis Steam relancé (fil de l'installation).
+                steamclient::request_cancel();
             }
         }
         self.push_notif(&tr("Téléchargements"), &tr("Téléchargement annulé"));

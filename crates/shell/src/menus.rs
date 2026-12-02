@@ -19,7 +19,7 @@ pub enum Act {
     /// Installer un jeu possédé (sans nouvelle question : c'est déjà la confirmation).
     Install(String),
     /// Jeu Steam, disque choisi (`None` : celui de Hearth), place suffisante.
-    InstallOn(String, Option<String>, bool),
+    InstallOn(String, String, bool, bool),
     Rename(String),
     Args(String),
     SteamOptions(String),
@@ -37,7 +37,8 @@ pub enum Act {
     /// Steam Big Picture, sur la page d'un jeu (appid) ou sur la bibliothèque.
     BigPicture(Option<String>),
     ShowHidden,
-    UpdateYes(String),
+    /// Jeu installé par SteamCMD : confié au client Steam.
+    GiveToSteam(String),
     DeleteProfile(usize),
     ProfileRename(String),
     ProfileAvatar(String),
@@ -89,8 +90,8 @@ impl Shell {
                 }
             }
         }
-        if self.is_scmd_game(&g.exe) && !running {
-            v.push((tr("Vérifier / mettre à jour"), Act::UpdateYes(g.id.clone())));
+        if self.is_scmd_game(&g.exe) && !running && stores::steamclient::available() {
+            v.push((tr("Confier à Steam"), Act::GiveToSteam(g.id.clone())));
         }
         v.push((tr(if g.hidden { "Afficher" } else { "Cacher" }), Act::Hide(g.id.clone())));
         if !g.install && !running {
@@ -105,17 +106,6 @@ impl Shell {
             _ => g.name,
         };
         self.menu_show(title, v);
-    }
-
-    /// Une mise à jour est disponible : on demande à l'utilisateur.
-    pub fn update_menu(&self, gid: usize) {
-        let Some(g) = self.games.borrow().get(gid).cloned() else { return };
-        self.menu_show(
-            format!("{} : {}", tr("Mise à jour disponible"), g.name),
-            vec![(tr("Mettre à jour maintenant"), Act::UpdateYes(g.id)), (tr("Plus tard"), Act::Cancel)],
-        );
-        // Ouverte toute seule (voir `maybe_prompt_update`) : sélection sur « Plus tard ».
-        self.ui.set_msel(1);
     }
 
     /// Index courant d'un jeu par son identifiant stable (peut avoir bougé, ou disparu, depuis
@@ -155,9 +145,9 @@ impl Shell {
                     self.install_owned(&g);
                 }
             }
-            Act::InstallOn(id, drive, fits) => {
+            Act::InstallOn(id, lib, new, fits) => {
                 self.ui.set_zone(back);
-                self.steam_install_on(&id, drive, fits);
+                self.steam_install_on(&id, lib, new, fits);
             }
             Act::Args(id) => {
                 let Some(cur) = self.games.borrow().iter().find(|g| g.id == id).map(|g| g.user_args.clone()) else { return };
@@ -230,9 +220,9 @@ impl Shell {
                 self.ui.set_zone(back);
                 self.hearth_update_install();
             }
-            Act::UpdateYes(id) => {
+            Act::GiveToSteam(id) => {
                 self.ui.set_zone(back);
-                self.steam_install(&id);
+                self.give_to_steam(&id);
             }
             Act::OfferStore(f) => self.set_offer_store_filter(f),
             Act::OfferSort(s) => self.set_offer_sort(s),
@@ -363,26 +353,13 @@ impl Shell {
             let appid = g.id.strip_prefix("steam-").map(String::from);
             // Un téléchargement/mise à jour de ce jeu encore actif écrirait pendant qu'on supprime ses
             // fichiers (dossier recréé en partie juste après, manifeste corrompu) : on l'arrête d'abord.
-            let had_active_dl = appid.as_deref().is_some_and(|a| self.dl.borrow().iter().any(|d| d.appid == a && matches!(d.state, scmd::DlState::Active)));
-            if had_active_dl {
-                stores::steamcmd::cancel(self.dl_pid.load(std::sync::atomic::Ordering::SeqCst));
-            }
             self.push_notif(&g.name, &tr("Désinstallation en cours…"));
             let name = g.name.clone();
             std::thread::spawn(move || {
-                // Hors du thread UI : la suppression des fichiers et l'attente de libération ne doivent pas geler l'interface.
-                if had_active_dl {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
+                // Hors du thread UI : la suppression des fichiers ne doit pas geler l'interface.
                 let ok = appid.as_deref().is_some_and(stores::steamcmd::uninstall);
                 let _ = slint::invoke_from_event_loop(move || {
                     crate::with_shell(|s| {
-                        if let Some(a) = &appid {
-                            // Sinon la mise à jour reste proposée (notification, écran Téléchargements) jusqu'à
-                            // la prochaine recherche programmée (jusqu'à 6 h) pour un jeu qui n'est déjà plus installé.
-                            s.updates.borrow_mut().retain(|u| u != a);
-                            s.prompted.borrow_mut().remove(a);
-                        }
                         s.push_notif(&name, &tr(if ok { "Jeu désinstallé" } else { "Désinstallation impossible" }));
                         s.poll_installed();
                         s.dl_refresh();

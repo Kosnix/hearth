@@ -144,7 +144,6 @@ struct Shell {
     /// Profil existant dont on modifie le nom (clavier) ou l'avatar (éditeur).
     profile_edit: RefCell<Option<String>>,
     avatar_for: RefCell<Option<String>>,
-    scmd_stage: Cell<u8>,
     steam_wait: Cell<bool>,
     /// Un lanceur de boutique (Epic, GOG Galaxy) démarre avant un jeu (voir `launchers`).
     launcher_wait: Cell<bool>,
@@ -182,15 +181,12 @@ struct Shell {
     fg_main: Cell<bool>,
     steam_timer: slint::Timer,
     steam_until: Cell<Option<std::time::Instant>>,
-    scmd_user_tmp: RefCell<String>,
-    scmd_pass: RefCell<String>,
-    scmd_pending: RefCell<Option<String>>,
     dl: RefCell<Vec<scmd::Dl>>,
     dl_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     dl_rows: Rc<VecModel<DlRow>>,
     dl_acts: RefCell<Vec<scmd::RowAct>>,
-    scmd_proc: RefCell<Option<stores::steamcmd::Pending>>,
-    updates: RefCell<Vec<String>>,
+    steam_live: RefCell<Vec<(String, String, u64, u64)>>,
+    dl_tick_n: Cell<u32>,
     wu: RefCell<winupd::Wu>,
     hearth_update: RefCell<Option<(String, String)>>,
     hearth_prompted: Cell<bool>,
@@ -202,7 +198,6 @@ struct Shell {
     hearth_dl_timer: slint::Timer,
     sound_catalog: RefCell<Vec<sounds::Pack>>,
     sound_list: RefCell<Vec<sounds::Pack>>,
-    prompted: RefCell<std::collections::HashSet<String>>,
     pick_ids: RefCell<Vec<String>>,
     identify_target: RefCell<Option<String>>,
     deals: Rc<VecModel<Deal>>,
@@ -379,7 +374,6 @@ fn main() -> Result<(), slint::PlatformError> {
         kb_args: RefCell::new(None),
         profile_edit: RefCell::new(None),
         avatar_for: RefCell::new(None),
-        scmd_stage: Cell::new(0),
         steam_wait: Cell::new(false),
         launcher_wait: Cell::new(false),
         zoom: Cell::new(0),
@@ -407,15 +401,12 @@ fn main() -> Result<(), slint::PlatformError> {
         fg_main: Cell::new(true),
         steam_timer: slint::Timer::default(),
         steam_until: Cell::new(None),
-        scmd_user_tmp: RefCell::new(String::new()),
-        scmd_pass: RefCell::new(String::new()),
-        scmd_pending: RefCell::new(None),
         dl: RefCell::new(vec![]),
         dl_pid: Default::default(),
         dl_rows: Rc::new(VecModel::default()),
         dl_acts: RefCell::new(vec![]),
-        scmd_proc: RefCell::new(None),
-        updates: RefCell::new(vec![]),
+        steam_live: RefCell::new(vec![]),
+        dl_tick_n: Cell::new(0),
         wu: RefCell::new(Default::default()),
         hearth_update: RefCell::new(None),
         hearth_prompted: Cell::new(false),
@@ -424,7 +415,6 @@ fn main() -> Result<(), slint::PlatformError> {
         hearth_dl_timer: slint::Timer::default(),
         sound_catalog: RefCell::new(vec![]),
         sound_list: RefCell::new(vec![]),
-        prompted: RefCell::new(Default::default()),
         pick_ids: RefCell::new(vec![]),
         identify_target: RefCell::new(None),
         deals: Rc::new(VecModel::default()),
@@ -1562,8 +1552,8 @@ impl Shell {
 
     fn kb_refresh(&self) {
         let text = self.settings.kb_text();
-        // Mots de passe masqués : SteamCMD et Wi-Fi.
-        let secret = self.scmd_stage.get() == 2 || !self.settings.kb_ssid().is_empty();
+        // Mot de passe Wi-Fi masqué.
+        let secret = !self.settings.kb_ssid().is_empty();
         let shown = if secret { "•".repeat(text.chars().count()) } else { text };
         self.ui.set_kb_text(shown.into());
         self.ui.set_kb_alt(keyboard::layout().alt_label.into());
@@ -1612,9 +1602,6 @@ impl Shell {
                     13
                 } else if self.rename_id.borrow_mut().take().is_some() || self.kb_args.borrow_mut().take().is_some() {
                     0
-                } else if self.scmd_stage.get() != 0 {
-                    self.scmd_cancel();
-                    0
                 } else {
                     self.home_zone()
                 };
@@ -1631,8 +1618,6 @@ impl Shell {
                     self.profile_renamed(&id, &text);
                 } else if self.kb_profile.replace(false) {
                     self.profile_named(text);
-                } else if self.scmd_stage.get() != 0 {
-                    self.scmd_text(text);
                 } else if let Some(id) = renaming {
                     self.ui.set_zone(0);
                     self.rename_game(&id, text.trim());
@@ -2098,7 +2083,7 @@ impl Shell {
         if self.ui.get_zone() == 8 {
             self.notif_times();
         }
-        self.maybe_prompt_update();
+        self.dl_tick();
         self.maybe_prompt_hearth_update();
         // Musique d'ambiance : seulement quand la console est devant (pas pendant un jeu).
         let want = i18n::music() && self.running.borrow().is_empty() && wm::find_window(MAIN_TITLE).is_some_and(|h| h == wm::foreground());
@@ -3447,7 +3432,6 @@ impl Shell {
         }
         self.append_owned(&mut new);
         self.replace_games(new);
-        self.prune_updates();
         self.rebuild();
         self.refresh_store_status();
     }

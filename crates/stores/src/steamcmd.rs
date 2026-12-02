@@ -1,10 +1,10 @@
-//! SteamCMD : installation et mise à jour de jeux Steam sans le client (identifiant + mot de passe saisis dans Hearth).
-//! Les jeux vont dans `%LOCALAPPDATA%\Hearth\steamcmd\steamapps\common`.
+//! SteamCMD, en anonyme (sans compte) : taille des jeux et options de lancement publiées par Steam.
+//! Jeux installés autrefois par SteamCMD (`%LOCALAPPDATA%\Hearth\steamcmd\steamapps\common`, ou un
+//! dossier par jeu sur un autre disque) : toujours lancés, désinstallés, ou confiés au client Steam.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,11 +12,7 @@ use std::process::Command;
 const NO_WINDOW: u32 = 0x0800_0000;
 const ZIP: &str = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip";
 
-/// Un seul SteamCMD à la fois sur ce dossier : la recherche de mises à jour en fond (`latest_builds`,
-/// toutes les 6 h) et un téléchargement actif (`install`) sont deux threads indépendants qui, sans ce
-/// verrou, pouvaient lancer `steamcmd.exe` en parallèle sur la même config. Un verrou maison (pas
-/// `std::sync::Mutex`) : sa prise doit pouvoir voyager dans `Pending` d'un thread à l'autre pendant
-/// l'attente d'un code Steam Guard (`MutexGuard` n'est pas `Send`, un jeton vide l'est).
+/// Un seul SteamCMD à la fois sur ce dossier (taille d'un jeu, options de lancement : threads indépendants).
 static LOCK_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Lock;
@@ -40,14 +36,6 @@ pub fn dir() -> PathBuf {
 
 fn exe() -> PathBuf {
     dir().join("steamcmd.exe")
-}
-
-/// Résultat d'une tentative de connexion.
-pub enum Login {
-    Ok,
-    /// Code Steam Guard (e-mail ou application) à fournir.
-    NeedCode,
-    Failed(String),
 }
 
 fn run(args: &[&str]) -> Result<String, String> {
@@ -77,267 +65,6 @@ pub fn ensure() -> Result<(), String> {
     Ok(())
 }
 
-fn failure(out: &str) -> String {
-    let l = out.to_lowercase();
-    if l.contains("error (timeout)") {
-        "délai dépassé (approbation non reçue, ou code Steam Guard requis)".into()
-    } else if l.contains("account logon denied") || l.contains("invalid login auth code") {
-        "code Steam Guard (e-mail) requis ou incorrect".into()
-    } else if l.contains("twofactorcodemismatch") || l.contains("two-factor code mismatch") {
-        "code Steam Guard incorrect ou expiré".into()
-    } else if l.contains("invalid password") || l.contains("invalidpassword") {
-        "mot de passe incorrect".into()
-    } else if l.contains("no subscription") {
-        "jeu non possédé par ce compte".into()
-    } else if l.contains("rate limit") {
-        "trop de tentatives, réessayez plus tard".into()
-    } else if l.contains("two-factor") || l.contains("steam guard") || l.contains("twofactor") {
-        "code Steam Guard requis".into()
-    } else if l.contains("not logged on") || l.contains("login failure") || l.contains("no cached credentials") {
-        "connexion requise".into()
-    } else if l.contains("no space") || l.contains("disk write failure") || l.contains("not enough disk") || l.contains("state is 0x202") {
-        // 0x202 : « app state » de SteamCMD pour un disque plein.
-        "espace disque insuffisant (libérez de la place puis réessayez)".into()
-    } else {
-        out.lines().rev().find(|x| x.trim().len() > 3).unwrap_or("échec").trim().to_string()
-    }
-}
-
-/// Processus SteamCMD interactif en attente d'un code Steam Guard.
-pub struct Pending {
-    child: std::process::Child,
-    out: Arc<Mutex<String>>,
-    offset: u64,
-    _lock: Lock,
-}
-
-fn spawn_piped(args: &[&str]) -> Result<(std::process::Child, Arc<Mutex<String>>), String> {
-    let mut child = Command::new(exe())
-        .args(args)
-        .current_dir(dir())
-        .creation_flags(NO_WINDOW)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let out = Arc::new(Mutex::new(String::new()));
-    if let Some(mut so) = child.stdout.take() {
-        let o = out.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = so.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut s) = o.lock() {
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
-            }
-        });
-    }
-    Ok((child, out))
-}
-
-fn console_log() -> PathBuf {
-    dir().join("logs").join("console_log.txt")
-}
-
-fn console_len() -> u64 {
-    std::fs::metadata(console_log()).map(|m| m.len()).unwrap_or(0)
-}
-
-/// Journal de SteamCMD depuis `offset` : SteamCMD ne vide sa sortie standard qu'à l'arrêt, le journal est la seule trace en direct.
-fn console_since(offset: u64) -> String {
-    let Ok(bytes) = std::fs::read(console_log()) else { return String::new() };
-    let start = (offset as usize).min(bytes.len());
-    String::from_utf8_lossy(&bytes[start..]).to_lowercase()
-}
-
-fn snapshot(out: &Arc<Mutex<String>>, offset: u64) -> String {
-    let o = out.lock().map(|s| s.to_lowercase()).unwrap_or_default();
-    format!("{o}\n{}", console_since(offset))
-}
-
-/// Attend la réussite, un échec, ou une demande de code (jusqu'à 3 minutes : l'utilisateur peut valider sur son téléphone).
-/// `lock` est conservé dans le `Pending` en cas d'attente de code : il ne sera relâché qu'à `submit_code`/`abandon`.
-fn await_login(mut child: std::process::Child, out: Arc<Mutex<String>>, code_sent: bool, offset: u64, lock: Lock) -> Login_ {
-    let t0 = std::time::Instant::now();
-    while t0.elapsed() < std::time::Duration::from_secs(180) {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let s = snapshot(&out, offset);
-        // « Waiting for user info » n'apparaît qu'une fois connecté ; la session est alors mémorisée par SteamCMD.
-        if s.contains("logged in ok") || s.contains("waiting for user info") {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = child.kill();
-            let _ = child.wait();
-            return Login_::Done(Login::Ok);
-        }
-        if s.contains("error (") {
-            let msg = failure(&s);
-            let _ = child.kill();
-            return Login_::Done(Login::Failed(msg));
-        }
-        if !code_sent && (s.contains("steam guard code") || s.contains("two-factor code") || s.contains("enter the current code") || s.contains("guard code")) {
-            return Login_::Wait(Pending { child, out, offset, _lock: lock });
-        }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Login_::Done(Login::Failed(failure(&s)));
-        }
-    }
-    let _ = child.kill();
-    Login_::Done(Login::Failed("délai dépassé".into()))
-}
-
-enum Login_ {
-    Done(Login),
-    Wait(Pending),
-}
-
-/// Connexion (SteamCMD garde ensuite la session : plus de mot de passe à saisir). Renvoie le processus en attente si un code est demandé.
-pub fn login(user: &str, pass: &str, code: Option<&str>) -> (Login, Option<Pending>) {
-    let lock = Lock::acquire();
-    if let Err(e) = ensure() {
-        return (Login::Failed(e), None);
-    }
-    let mut args = vec!["+@NoPromptForPassword", "0", "+login", user, pass];
-    if let Some(c) = code {
-        args.push(c);
-    }
-    let offset = console_len();
-    let (child, out) = match spawn_piped(&args) {
-        Ok(x) => x,
-        Err(e) => return (Login::Failed(e), None),
-    };
-    match await_login(child, out, code.is_some(), offset, lock) {
-        Login_::Done(l) => (l, None),
-        Login_::Wait(p) => (Login::NeedCode, Some(p)),
-    }
-}
-
-/// Envoie le code Steam Guard au même processus (même session : pas de second essai avec le mot de passe).
-pub fn submit_code(mut p: Pending, code: &str) -> Login {
-    // Code vide : l'utilisateur valide la connexion sur son téléphone, on attend simplement.
-    if let Some(si) = p.child.stdin.as_mut().filter(|_| !code.is_empty()) {
-        let _ = si.write_all(format!("{code}\n").as_bytes());
-        let _ = si.flush();
-    }
-    match await_login(p.child, p.out, true, p.offset, p._lock) {
-        Login_::Done(l) => l,
-        Login_::Wait(mut p) => {
-            let _ = p.child.kill();
-            Login::Failed("code Steam Guard incorrect".into())
-        }
-    }
-}
-
-pub fn abandon(mut p: Pending) {
-    let _ = p.child.kill();
-}
-
-/// Session mémorisée par SteamCMD pour cet identifiant ?
-pub fn session_ok(user: &str) -> bool {
-    let _lock = Lock::acquire();
-    run(&["+@NoPromptForPassword", "1", "+login", user, "+quit"]).is_ok_and(|o| o.contains("Logged in OK") || o.contains("Waiting for user info"))
-}
-
-/// Dernière ligne « …progress: 42.57 (123456 / 290000)… » du journal SteamCMD, si présente : c'est la
-/// seule source qui avance en continu (le manifeste `.acf`, lui, ne se met à jour qu'à des étapes,
-/// parfois seulement au tout début et à la toute fin — d'où une barre qui semblait sauter de 0 à 100 %).
-fn last_progress(log: &str) -> Option<(f64, f64)> {
-    let rest = &log[log.rfind("progress: ")? + "progress: ".len()..];
-    let inner = &rest[rest.find('(')? + 1..rest.find(')')?];
-    let (done, total) = inner.split_once('/')?;
-    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
-}
-
-/// Installe ou met à jour un jeu (bloquant, long). `pid` reçoit le processus (pour annuler), `progress` le pourcentage.
-pub fn install(user: &str, appid: &str, pid: &AtomicU32, progress: impl Fn(f64, f64)) -> Result<(), String> {
-    let _lock = Lock::acquire();
-    ensure()?;
-    let offset = console_len();
-    let target = location(appid).map(|p| p.to_string_lossy().into_owned());
-    let mut args: Vec<&str> = vec!["+@NoPromptForPassword", "1"];
-    if let Some(t) = &target {
-        args.extend(["+force_install_dir", t.as_str()]);
-    }
-    args.extend(["+login", user, "+app_update", appid, "validate", "+quit"]);
-    let (mut child, out) = spawn_piped(&args)?;
-    pid.store(child.id(), Ordering::SeqCst);
-    let mut last = -1.0f64;
-    loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let s = console_since(offset);
-        // Progression en direct depuis le journal ; repli sur le manifeste si le journal n'en dit rien
-        // encore (début de partie, ou jeu déjà entièrement validé sans retéléchargement).
-        let found = last_progress(&s).or_else(|| {
-            let m = manifest(appid)?;
-            let n = |k: &str| field(&m, k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let (total, done) = (n("BytesToDownload"), n("BytesDownloaded"));
-            (total > 0.0).then_some((done, total))
-        });
-        if let Some((done, total)) = found {
-            if done != last {
-                last = done;
-                progress(done, total);
-            }
-        }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
-        }
-        // Connexion refusée en cours de route : inutile d'attendre.
-        if s.contains("error (invalid password") || s.contains("error (no cached") {
-            let _ = child.kill();
-            break;
-        }
-    }
-    pid.store(0, Ordering::SeqCst);
-    let text = format!("{}\n{}", out.lock().map(|s| s.clone()).unwrap_or_default(), console_since(offset));
-    if is_installed(appid) || text.to_lowercase().contains("fully installed") {
-        Ok(())
-    } else {
-        Err(failure(&text.to_lowercase()))
-    }
-}
-
-/// Interrompt un téléchargement en cours.
-pub fn cancel(pid: u32) {
-    if pid != 0 {
-        let _ = Command::new("taskkill").args(["/pid", &pid.to_string(), "/t", "/f"]).creation_flags(NO_WINDOW).status();
-    }
-}
-
-/// Numéro de build public le plus récent de chaque jeu.
-pub fn latest_builds(user: &str, ids: &[String]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if ids.is_empty() {
-        return map;
-    }
-    let _lock = Lock::acquire();
-    if ensure().is_err() {
-        return map;
-    }
-    let mut args: Vec<&str> = vec!["+@NoPromptForPassword", "1", "+login", user, "+app_info_update", "1"];
-    for id in ids {
-        args.push("+app_info_print");
-        args.push(id);
-    }
-    args.push("+quit");
-    let Ok(out) = run(&args) else { return map };
-    for block in out.split("AppID : ").skip(1) {
-        let id: String = block.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Some(b) = block.find("\"branches\"") else { continue };
-        let rest = &block[b..];
-        let Some(p) = rest.find("\"public\"") else { continue };
-        let rest = &rest[p..];
-        let Some(k) = rest.find("\"buildid\"") else { continue };
-        let value: Vec<&str> = rest[k + 9..].lines().next().unwrap_or("").split('"').collect();
-        if let Some(v) = value.get(1).filter(|v| !v.is_empty()) {
-            map.insert(id, v.to_string());
-        }
-    }
-    map
-}
-
 /// Jeux installés sur un autre disque : dossier propre à chaque jeu (`X:\Hearth\steamapps\common\<appid>`,
 /// passé à SteamCMD par `+force_install_dir`), qui contient aussi son manifeste (`steamapps\appmanifest_…`).
 fn locations_file() -> PathBuf {
@@ -356,28 +83,6 @@ fn location(appid: &str) -> Option<PathBuf> {
     locations().into_iter().find(|(a, _)| a == appid).map(|(_, p)| p)
 }
 
-/// Dossier d'un jeu installé ailleurs que dans le dossier de SteamCMD, sur le disque `drive` (« D:\ »).
-pub fn location_on(drive: &str, appid: &str) -> PathBuf {
-    PathBuf::from(drive).join("Hearth").join("steamapps").join("common").join(appid)
-}
-
-/// Où installer ce jeu : `None` = dossier de SteamCMD. Un emplacement précédent inachevé est effacé.
-pub fn set_location(appid: &str, path: Option<PathBuf>) {
-    let mut v: Vec<(String, PathBuf)> = locations();
-    if let Some(old) = v.iter().find(|(a, _)| a == appid).map(|(_, p)| p.clone()) {
-        if Some(&old) != path.as_ref() && !is_installed(appid) && old.ends_with(appid) {
-            let _ = std::fs::remove_dir_all(&old);
-        }
-    }
-    v.retain(|(a, _)| a != appid);
-    if let Some(p) = path {
-        let _ = std::fs::create_dir_all(&p);
-        v.push((appid.to_string(), p));
-    }
-    let text: String = v.iter().map(|(a, p)| format!("{a}\t{}\n", p.display())).collect();
-    let _ = std::fs::write(locations_file(), text);
-}
-
 /// Ce chemin (exécutable de jeu) a-t-il été installé par SteamCMD, ici ou sur un autre disque ?
 pub fn owns_path(p: &Path) -> bool {
     p.starts_with(dir()) || locations().iter().any(|(_, d)| p.starts_with(d))
@@ -387,20 +92,28 @@ fn manifest_path(appid: &str) -> PathBuf {
     location(appid).unwrap_or_else(dir).join("steamapps").join(format!("appmanifest_{appid}.acf"))
 }
 
-fn manifest(appid: &str) -> Option<String> {
-    std::fs::read_to_string(manifest_path(appid)).ok()
+/// Dossier du jeu et manifeste d'un jeu installé par SteamCMD (pour le confier au client Steam).
+pub fn game_paths(appid: &str) -> Option<(PathBuf, PathBuf)> {
+    let m = manifest_path(appid);
+    let dir = match location(appid) {
+        Some(d) => d,
+        None => dir().join("steamapps").join("common").join(field(&std::fs::read_to_string(&m).ok()?, "installdir").filter(|d| !d.is_empty() && !d.contains(['\\', '/', ':']))?),
+    };
+    Some((dir, m))
 }
 
-/// Jeu entièrement installé par SteamCMD (et pas un téléchargement interrompu) ?
-pub fn is_installed(appid: &str) -> bool {
-    manifest(appid).and_then(|m| field(&m, "StateFlags")).and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f & 4 != 0)
+/// Oublie l'emplacement d'un jeu confié au client Steam.
+pub fn forget(appid: &str) {
+    let v: Vec<(String, PathBuf)> = locations().into_iter().filter(|(a, _)| a != appid).collect();
+    let text: String = v.iter().map(|(a, p)| format!("{a}\t{}\n", p.display())).collect();
+    let _ = std::fs::write(locations_file(), text);
 }
 
 /// Taille installée estimée (octets) : dépôts Windows de base (sans DLC ni autre langue que l'anglais).
-pub fn app_size(user: &str, appid: &str) -> Option<u64> {
+pub fn app_size(appid: &str) -> Option<u64> {
     let _lock = Lock::acquire();
     ensure().ok()?;
-    let out = run(&["+@NoPromptForPassword", "1", "+login", user, "+app_info_update", "1", "+app_info_print", appid, "+quit"]).ok()?;
+    let out = run(&["+@NoPromptForPassword", "1", "+login", "anonymous", "+app_info_update", "1", "+app_info_print", appid, "+quit"]).ok()?;
     let block = out.split("AppID : ").nth(1)?;
     let tree = vdf(&block[block.find('{')?..]);
     let mut total = 0u64;
@@ -425,38 +138,14 @@ fn field(text: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Build installé localement.
-pub fn local_build(appid: &str) -> Option<String> {
-    field(&manifest(appid)?, "buildid")
-}
-
-/// Identifiants des jeux installés par SteamCMD.
-pub fn installed_ids() -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(dir().join("steamapps"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.strip_prefix("appmanifest_")?.strip_suffix(".acf").map(String::from).filter(|id| id != "228980")
-        })
-        .collect();
-    for (a, _) in locations() {
-        if !ids.contains(&a) && manifest(&a).is_some() {
-            ids.push(a);
-        }
-    }
-    ids
-}
-
 /// Supprime un jeu installé par SteamCMD.
 pub fn uninstall(appid: &str) -> bool {
     if let Some(d) = location(appid) {
         let _ = std::fs::remove_dir_all(&d);
-        set_location(appid, None);
+        forget(appid);
         return true;
     }
-    let Some(m) = manifest(appid) else { return false };
+    let Some(m) = std::fs::read_to_string(manifest_path(appid)).ok() else { return false };
     if let Some(d) = field(&m, "installdir").filter(|d| !d.is_empty() && !d.contains(['\\', '/', ':'])) {
         let _ = std::fs::remove_dir_all(dir().join("steamapps").join("common").join(d));
     }
