@@ -1976,6 +1976,36 @@ impl Shell {
         self.guide.set_session(started.map(|t| session_label(t.elapsed().as_secs())).unwrap_or_default().into());
     }
 
+    /// Fermeture d'un jeu (guide, ou menu de sa tuile sur l'accueil) : demande polie d'abord ; si elle
+    /// est déjà en cours (jeu qui ne répond pas, confirmation ignorée), le processus est tué.
+    pub fn close_game(&self, tile: usize) {
+        if let Some(r) = self.running.borrow_mut().iter_mut().find(|r| r.tile == tile) {
+            if r.closing {
+                r.session.kill();
+            } else {
+                r.closing = true;
+                r.session.close();
+            }
+        }
+        let mut ext = self.ext_game.borrow_mut();
+        if let Some(e) = ext.as_mut().filter(|e| e.tile == tile) {
+            if e.closing {
+                wm::kill_owner(e.hwnd);
+                e.tree.kill();
+            } else {
+                e.closing = true;
+                wm::close_window(e.hwnd);
+            }
+        }
+    }
+
+    /// Jeu en cours sur cette tuile (lancé par Hearth ou repéré après un lancement par sa boutique) :
+    /// `Some(fermeture déjà demandée)`.
+    pub fn game_closing(&self, tile: usize) -> Option<bool> {
+        let r = self.running.borrow().iter().find(|r| r.tile == tile).map(|r| r.closing);
+        r.or_else(|| self.ext_game.borrow().as_ref().filter(|e| e.tile == tile).map(|e| e.closing))
+    }
+
     fn guide_action(&self, item: i32, delta: i32) {
         if self.guide_bp.get() && delta == 0 && self.bigpic_guide_action(item) {
             return;
@@ -2000,28 +2030,7 @@ impl Shell {
             }
             (2, 0) => {
                 self.hide_guide();
-                let mut running = self.running.borrow_mut();
-                if let Some(r) = running.iter_mut().find(|r| r.tile == tile) {
-                    if r.closing {
-                        r.session.kill();
-                    } else {
-                        r.closing = true;
-                        r.session.close();
-                    }
-                }
-                drop(running);
-                {
-                    let mut ext = self.ext_game.borrow_mut();
-                    if let Some(e) = ext.as_mut().filter(|e| e.tile == tile) {
-                        if e.closing {
-                            wm::kill_owner(e.hwnd);
-                            e.tree.kill();
-                        } else {
-                            e.closing = true;
-                            wm::close_window(e.hwnd);
-                        }
-                    }
-                }
+                self.close_game(tile);
                 // Laisse le jeu afficher sa propre confirmation éventuelle.
                 if let Some(h) = game() {
                     wm::focus(h);

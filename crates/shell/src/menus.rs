@@ -16,6 +16,8 @@ pub enum Act {
     // réordonner la liste si un autre jeu est installé/désinstallé par une boutique) — un index capturé
     // à l'ouverture du menu agirait alors sur le jeu qui s'y trouve maintenant, pas celui affiché.
     Launch(String),
+    /// Jeu en cours fermé depuis l'accueil (forcé si une fermeture est déjà demandée).
+    CloseGame(String),
     /// Installer un jeu possédé (sans nouvelle question : c'est déjà la confirmation).
     Install(String),
     /// Jeu Steam, disque choisi (`None` : celui de Hearth), place suffisante.
@@ -77,12 +79,17 @@ impl Shell {
     /// Options d'un jeu (bouton Options, clic droit).
     pub fn game_menu(&self, gid: usize) {
         let Some(g) = self.games.borrow().get(gid).cloned() else { return };
-        let running = self.running.borrow().iter().any(|r| r.tile == gid);
+        let closing = self.game_closing(gid);
+        let running = closing.is_some();
         let mut v: Vec<(String, Act)> = vec![];
         if g.install {
             v.push((tr("Installer"), Act::Install(g.id.clone())));
         } else {
             v.push((tr(if running { "Reprendre" } else { "Jouer" }), Act::Launch(g.id.clone())));
+            // Fermer le jeu sans y retourner (deuxième demande : fermeture forcée).
+            if let Some(c) = closing {
+                v.push((tr(if c { "Forcer la fermeture" } else { "Fermer le jeu" }), Act::CloseGame(g.id.clone())));
+            }
             v.push((tr("Modifier le nom"), Act::Rename(g.id.clone())));
             v.push((tr("Visuels"), Act::Visuals(g.id.clone())));
             let args = if g.user_args.trim().is_empty() { tr("Arguments de lancement") } else { format!("{} ({})", tr("Arguments de lancement"), g.user_args.trim()) };
@@ -139,6 +146,15 @@ impl Shell {
         let back = self.ui.get_menu_return();
         match act {
             Act::Cancel => self.ui.set_zone(back),
+            Act::CloseGame(id) => {
+                self.ui.set_zone(back);
+                if let Some(g) = self.gid_of(&id) {
+                    let forced = self.game_closing(g) == Some(true);
+                    self.close_game(g);
+                    let name = self.games.borrow().get(g).map(|g| g.name.clone()).unwrap_or_default();
+                    self.push_notif(&tr(if forced { "Forcer la fermeture" } else { "Fermer le jeu" }), &name);
+                }
+            }
             Act::Launch(id) => {
                 let Some(g) = self.gid_of(&id) else { return };
                 self.ui.set_zone(0);
