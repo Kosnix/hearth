@@ -133,7 +133,7 @@ struct Shell {
     oobe_step: Cell<i32>,
     oobe_rows: Rc<VecModel<SettingRow>>,
     oobe_content: Cell<usize>,
-    oobe_sys: RefCell<[u8; 5]>,
+    oobe_sys: RefCell<[u8; 6]>,
     kb_oobe_name: Cell<bool>,
     oobe_avatar: Cell<bool>,
     pad_up: Cell<bool>,
@@ -375,7 +375,7 @@ fn main() -> Result<(), slint::PlatformError> {
         oobe_step: Cell::new(-1),
         oobe_rows: Rc::new(VecModel::default()),
         oobe_content: Cell::new(0),
-        oobe_sys: RefCell::new([0; 5]),
+        oobe_sys: RefCell::new([0; 6]),
         kb_oobe_name: Cell::new(false),
         oobe_avatar: Cell::new(false),
         pad_up: Cell::new(false),
@@ -522,8 +522,6 @@ fn main() -> Result<(), slint::PlatformError> {
     i18n::init();
     theme::load();
     keyboard::load();
-    // Manette principale (Réglages > Manettes), transmise aux jeux quand plusieurs sont branchées.
-    settings::ordered_pads(system::pads::list());
     shell.apply_theme();
     i18n::init_audio_prefs();
     if !desktop_only {
@@ -741,11 +739,11 @@ fn main() -> Result<(), slint::PlatformError> {
     SHELL.with(|s| *s.borrow_mut() = Some(shell.clone()));
     // Pilote de manette Xbox virtuelle (ViGEmBus) : installé automatiquement s'il manque (un seul essai).
     // L'assistant administrateur (une seule validation Windows, au premier lancement) est réinstallé quand sa liste d'opérations change (version 2 : ViGEmBus) ; ensuite plus aucune invite.
-    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée. Version 6 : pilotes, pas de redémarrage automatique en session, localisation (Wi-Fi).
-    let marker = stores::base_dir().join("helper-v7.done");
+    // Version 4 : HidHide (manettes Sony cachées aux jeux, qui ne voient que leur copie Xbox). Version 5 : mises à jour Windows, veille prolongée. Version 6 : pilotes, pas de redémarrage automatique en session, localisation (Wi-Fi). Version 8 : DS4Windows sur la liste blanche de HidHide.
+    let marker = stores::base_dir().join("helper-v8.done");
     // Invite refusée ou restée sans réponse (personne devant l'écran) : nouvel essai au plus une fois par jour,
     // avec une notification qui dit quoi faire (le marqueur n'est posé qu'après réussite).
-    let tried = stores::base_dir().join("helper-v7.tried");
+    let tried = stores::base_dir().join("helper-v8.tried");
     let recent = std::fs::metadata(&tried).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(24 * 3600));
     if !marker.exists() && !recent && oobe::is_done() {
         let _ = std::fs::write(&tried, "1");
@@ -777,13 +775,13 @@ fn main() -> Result<(), slint::PlatformError> {
         std::thread::spawn(move || {
             // Laisse le temps à une mise à jour de l'assistant lancée ci-dessus de se terminer.
             std::thread::sleep(Duration::from_secs(90));
-            if stores::base_dir().join("helper-v7.done").exists() && system::admin::try_request("noautoreboot").is_ok() {
+            if stores::base_dir().join("helper-v8.done").exists() && system::admin::try_request("noautoreboot").is_ok() {
                 let _ = std::fs::write(&noreboot, "1");
             }
         });
     }
     if !desktop_only {
-        spawn_hidhide();
+        spawn_pads();
     }
     if !desktop_only {
     input::spawn(|nav| {
@@ -1127,7 +1125,7 @@ impl Shell {
     /// Active ou quitte le mode souris (menu guide ; la manette le fait aussi avec L3 + R3).
     fn pad_toggle(&self) {
         let on = !input::mouse_active();
-        if on && !input::sony_connected() {
+        if on && !input::pad_connected() {
             return;
         }
         input::set_mouse_active(on);
@@ -1425,7 +1423,7 @@ impl Shell {
                 self.open_cat(3);
             }
             settings::Outcome::PadDrivers => {
-                self.push_notif(&tr("Manettes PlayStation dans les jeux"), &tr("Installation des pilotes…"));
+                self.push_notif(&tr("Manettes PlayStation et Nintendo"), &tr("Installation des pilotes…"));
                 std::thread::spawn(|| {
                     let mut r = Ok(());
                     if !system::pads::vigem_installed() {
@@ -1434,11 +1432,14 @@ impl Shell {
                     if r.is_ok() && !system::hidhide::installed() {
                         r = system::install::winget("Nefarius.HidHide");
                     }
+                    if r.is_ok() && !stores::ds4w::installed() {
+                        r = stores::ds4w::install().map_err(|e| format!("DS4Windows : {}", tr(&e)));
+                    }
                     let _ = slint::invoke_from_event_loop(move || {
                         with_shell(|s| {
                             match r {
-                                Ok(()) => s.push_notif(&tr("Manettes PlayStation dans les jeux"), &tr("Pilotes installés : redémarrez le PC si les manettes ne sont pas reconnues")),
-                                Err(e) => s.push_notif(&tr("Manettes PlayStation dans les jeux"), &e),
+                                Ok(()) => s.push_notif(&tr("Manettes PlayStation et Nintendo"), &tr("Pilotes installés : redémarrez le PC si les manettes ne sont pas reconnues")),
+                                Err(e) => s.push_notif(&tr("Manettes PlayStation et Nintendo"), &e),
                             }
                             if s.ui.get_zone() == 3 && s.ui.get_cat() == 4 {
                                 s.open_cat(4);
@@ -1496,7 +1497,7 @@ impl Shell {
                     let r = system::admin::setup();
                     if r.is_ok() {
                         // L'assistant vient d'être (ré)installé à la version courante.
-                        let _ = std::fs::write(stores::base_dir().join("helper-v7.done"), "1");
+                        let _ = std::fs::write(stores::base_dir().join("helper-v8.done"), "1");
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         with_shell(|s| {
@@ -1772,7 +1773,7 @@ impl Shell {
                 if ok && st.BatteryFlag & 128 == 0 && st.BatteryLifePercent <= 100 { (st.BatteryLifePercent as i32, st.ACLineStatus == 1) } else { (-1, false) }
             };
             let vol = system::audio::volume().map_or(-1, |v| if system::audio::muted() { 0 } else { v as i32 });
-            // Manette « principale » (Réglages > Manettes) en premier, pour la pastille de la barre d'état.
+            // Première manette réelle (copies Xbox de DS4Windows écartées), pour la pastille de la barre d'état.
             let first = settings::ordered_pads(system::pads::list()).into_iter().next();
             let pad = first.as_ref().map_or(-1, |p| p.battery.map_or(101, |b| b as i32));
             let charging = first.is_some_and(|p| p.charging);
@@ -1860,12 +1861,9 @@ impl Shell {
 
     fn home(&self) {
         // Retour au menu : la manette doit naviguer (un mode souris resté actif la rendait muette,
-        // ou L3+R3 encore réservé au jeu qu'on vient de quitter empêchait de rebasculer). Une manette Sony
-        // relue de force, au cas où le jeu aurait changé son mode de rapport HID (Steam Input…) sans que
-        // Windows.Gaming.Input ne s'en rende compte tout seul.
+        // ou L3+R3 encore réservé au jeu qu'on vient de quitter empêchait de rebasculer).
         self.kb_abort();
         input::set_chord(true);
-        input::resync_pads();
         if input::mouse_active() {
             input::set_mouse_active(false);
             self.pad_sync();
@@ -1902,10 +1900,10 @@ impl Shell {
         set!(self.splash);
         set!(self.pad);
         self.desktop_theme_changed();
-        // Bandeau lumineux de la DualSense assorti à l'accent du thème (HID brut, au mieux : lecture
-        // bloquante de courte durée, donc hors du thread UI).
-        let [r, g, b] = p.accent;
-        std::thread::spawn(move || system::dualsense::set_lightbar(r, g, b));
+        // Bandeau lumineux des manettes PlayStation assorti à l.accent du thème (DS4Windows : un
+        // processus par manette, donc hors du thread UI).
+        *ACCENT.lock().unwrap_or_else(|e| e.into_inner()) = p.accent;
+        std::thread::spawn(pads_light);
     }
 
     fn open_guide(&self, tile: usize) {
@@ -1949,14 +1947,10 @@ impl Shell {
         let notes: Vec<SharedString> = self.notifs.iter().take(MAX_NOTES).map(|n| format!("{}  ·  {}", n.text, notif_age(now.saturating_sub(n.stamp as u64))).into()).collect();
         self.notes.set_vec(notes);
         self.guide.set_pad(self.ui.get_st_pad());
-        self.guide.set_mouse_ok(input::sony_connected());
+        self.guide.set_mouse_ok(input::pad_connected());
         self.guide.set_sel(0);
         self.guide.set_volume(system::audio::volume().map_or(-1, |v| if system::audio::muted() { 0 } else { v as i32 }));
         if let Some(h) = wm::find_window(GUIDE_TITLE) {
-            // La capture n'est posée qu'une fois l'overlay effectivement retrouvé : sinon elle resterait
-            // bloquée à `true` sans aucun guide visible pour la relâcher (Retour), la manette virtuelle
-            // (ViGEm) arrêtant de transmettre au jeu pour de bon.
-            input::set_capture(true);
             self.reassert_guide_overlay(h);
             self.guide.window().request_redraw();
             // Reclame le premier plan tant que le guide reste ouvert : un jeu peut reprendre l'ordre
@@ -2223,7 +2217,6 @@ impl Shell {
     }
 
     fn hide_guide(&self) {
-        input::set_capture(false);
         self.guide_watch.stop();
         if let Some(h) = wm::find_window(GUIDE_TITLE) {
             wm::hide(h);
@@ -3958,28 +3951,66 @@ fn notif_age(secs: u64) -> String {
     }
 }
 
-/// HidHide : dès qu'une manette Sony a sa copie Xbox (ViGEmBus), la vraie est cachée aux jeux (sinon ils
-/// verraient deux manettes) ; Hearth, sur liste blanche, la lit toujours. Refait à chaque nouvelle
-/// manette (son instance doit être ajoutée à la liste). Le superviseur retire le masquage à l'arrêt.
-fn spawn_hidhide() {
+/// Couleur d'accent du thème, reprise sur le bandeau lumineux des manettes PlayStation (DS4Windows).
+static ACCENT: std::sync::Mutex<[u8; 3]> = std::sync::Mutex::new([0, 0, 0]);
+
+fn pads_light() {
+    let [r, g, b] = *ACCENT.lock().unwrap_or_else(|e| e.into_inner());
+    if [r, g, b] != [0, 0, 0] {
+        stores::ds4w::set_light(r, g, b);
+    }
+}
+
+/// Manettes PlayStation/Nintendo : DS4Windows (copies Xbox 360 pour les jeux et pour Hearth) installé
+/// au besoin (sans droits administrateur, ViGEmBus requis), lancé, relancé s'il s'arrête. Ensuite HidHide
+/// cache les vraies manettes aux jeux (sinon ils en verraient deux), DS4Windows et Hearth restant sur
+/// liste blanche ; refait à chaque nouvelle manette (son instance doit être ajoutée à la liste). Le
+/// superviseur lève le masquage et ferme DS4Windows à l'arrêt de la console.
+fn spawn_pads() {
     std::thread::spawn(|| {
         let Some(exe) = std::env::current_exe().ok().map(|p| p.display().to_string()) else { return };
-        let mut done = 0usize;
+        let ds4 = stores::ds4w::exe().display().to_string();
+        let (mut done, mut seen, mut tick) = (0usize, 0usize, 0u32);
+        let mut was_wanted = true;
+        let mut vigem = false;
+        let mut install_tried = false;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            let n = input::sony_hid_count();
-            let wanted = i18n::pref("pads_hide").as_deref() != Some("0");
-            if n == done || n == 0 || !wanted || input::virtual_count() == 0 || !system::hidhide::installed() {
-                if n == 0 {
-                    done = 0;
+            // Pilote vérifié une fois par minute (commande `sc`) : il peut être installé en cours de route.
+            if tick % 20 == 0 {
+                vigem = system::pads::vigem_installed();
+                if vigem && !install_tried && !stores::ds4w::installed() {
+                    install_tried = true;
+                    if let Err(e) = stores::ds4w::install() {
+                        eprintln!("DS4Windows : {e}");
+                    }
                 }
-                continue;
             }
-            let r = system::hidhide::enable(&exe).or_else(|_| system::admin::try_request(&format!("hidhide-on {exe}")));
-            if let Err(e) = r {
-                eprintln!("HidHide : {e}");
+            tick = tick.wrapping_add(1);
+            let running = vigem && stores::ds4w::start();
+            let n = input::foreign_count();
+            if n != seen && n > 0 && running {
+                pads_light();
             }
-            done = n;
+            seen = n;
+            // Sans l'assistant v8, DS4Windows ne serait pas sur liste blanche : masquer les manettes le
+            // rendrait aveugle (plus aucune manette PlayStation, ni en jeu ni dans Hearth).
+            let helper = stores::base_dir().join("helper-v8.done").exists();
+            let wanted = i18n::pref("pads_hide").as_deref() != Some("0");
+            // Masquage réactivé dans les Réglages : à refaire même sans nouvelle manette.
+            if wanted && !was_wanted {
+                done = 0;
+            }
+            was_wanted = wanted;
+            if n == 0 {
+                done = 0;
+            } else if n != done && wanted && running && helper && system::hidhide::installed() {
+                let r = system::hidhide::enable(&[&exe, &ds4]).or_else(|_| system::admin::try_request(&format!("hidhide-on {exe}")));
+                if let Err(e) = r {
+                    eprintln!("HidHide : {e}");
+                }
+                done = n;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
 }

@@ -1,5 +1,5 @@
-//! HidHide (pilote libre de Nefarius) : les vraies manettes Sony sont cachées aux jeux, qui ne voient
-//! que leurs copies Xbox (ViGEmBus) ; la console Hearth, sur liste blanche, les lit toujours.
+//! HidHide (pilote libre de Nefarius) : les vraies manettes PlayStation/Nintendo sont cachées aux jeux, qui ne voient
+//! que leurs copies Xbox (DS4Windows + ViGEmBus) ; DS4Windows et la console Hearth, sur liste blanche, les voient toujours.
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -29,27 +29,30 @@ pub fn run(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Instance HID d'une manette Sony, en USB (`VID_054C`) ou en Bluetooth (`VID&0002054C`).
-fn is_sony(path: &str) -> bool {
+/// Instance HID d'une manette Sony (054C) ou Nintendo (057E), en USB (`VID_054C`) ou en Bluetooth (`VID&0002054C`).
+fn is_foreign(path: &str) -> bool {
     let p = path.to_uppercase();
-    p.contains("VID_054C") || p.contains("VID&0002054C")
+    ["054C", "057E"].iter().any(|v| p.contains(&format!("VID_{v}")) || p.contains(&format!("VID&0002{v}")))
 }
 
-/// Chemins d'instance des manettes Sony dans l'inventaire JSON de `--dev-gaming`.
-fn sony_paths(json: &str) -> Vec<String> {
+/// Chemins d'instance des manettes PlayStation/Nintendo dans l'inventaire JSON de `--dev-gaming`.
+fn pad_paths(json: &str) -> Vec<String> {
     json.split("\"deviceInstancePath\"")
         .skip(1)
         .filter_map(|part| part.split('"').nth(1))
         .map(|v| v.replace("\\\\", "\\"))
-        .filter(|p| is_sony(p))
+        .filter(|p| is_foreign(p))
         .collect()
 }
 
-/// La console autorisée, les manettes Sony présentes cachées, masquage activé (une seule commande).
-pub fn enable(shell: &str) -> Result<(), String> {
+/// Applications autorisées (console, DS4Windows), manettes PlayStation/Nintendo présentes cachées, masquage activé (une seule commande).
+pub fn enable(apps: &[&str]) -> Result<(), String> {
     let list = run(&["--dev-gaming"])?;
-    let paths = sony_paths(&list);
-    let mut args = vec!["--app-reg", shell];
+    let paths = pad_paths(&list);
+    let mut args = vec![];
+    for a in apps {
+        args.extend(["--app-reg", *a]);
+    }
     for p in &paths {
         args.extend(["--dev-hide", p.as_str()]);
     }
@@ -69,7 +72,7 @@ pub fn active() -> bool {
 mod tests {
     #[test]
     fn paths() {
-        let j = r#"[{"friendlyName":"DualSense","devices":[{"present":true,"deviceInstancePath":"HID\\VID_054C&PID_0CE6&MI_03\\7&1&0&0000","baseContainerDeviceInstancePath":"USB\\VID_054C&PID_0CE6\\1"},{"deviceInstancePath":"HID\\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\\9&2"},{"deviceInstancePath":"HID\\VID_045E&PID_028E\\1"}]}]"#;
-        assert_eq!(super::sony_paths(j), [r"HID\VID_054C&PID_0CE6&MI_03\7&1&0&0000", r"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\9&2"]);
+        let j = r#"[{"friendlyName":"DualSense","devices":[{"present":true,"deviceInstancePath":"HID\\VID_054C&PID_0CE6&MI_03\\7&1&0&0000","baseContainerDeviceInstancePath":"USB\\VID_054C&PID_0CE6\\1"},{"deviceInstancePath":"HID\\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\\9&2"},{"deviceInstancePath":"HID\\VID_045E&PID_028E\\1"},{"deviceInstancePath":"HID\\VID_057E&PID_2009\\8&1"}]}]"#;
+        assert_eq!(super::pad_paths(j), [r"HID\VID_054C&PID_0CE6&MI_03\7&1&0&0000", r"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\9&2", r"HID\VID_057E&PID_2009\8&1"]);
     }
 }

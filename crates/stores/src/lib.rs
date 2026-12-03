@@ -12,6 +12,7 @@ mod reg;
 mod steam;
 pub mod steamcmd;
 pub mod steamclient;
+pub mod ds4w;
 
 pub mod account;
 pub mod qr;

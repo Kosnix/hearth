@@ -1,13 +1,10 @@
-//! Lecture/écriture HID brute du DualSense (hidapi), en complément de Windows.Gaming.Input : batterie
-//! fiable y compris en Bluetooth (où `RawGameController::TryGetBatteryReport` ment souvent) et couleur
-//! du bandeau lumineux. Offsets du protocole tirés du pilote noyau Linux `hid-playstation.c`
+//! Lecture HID brute du DualSense (hidapi, accès partagé avec DS4Windows), en complément de Windows.Gaming.Input : batterie
+//! fiable y compris en Bluetooth (où `RawGameController::TryGetBatteryReport` ment souvent). La couleur
+//! du bandeau lumineux est confiée à DS4Windows. Offsets du protocole tirés du pilote noyau Linux `hid-playstation.c`
 //! (GPL-2.0-or-later, documentation du format uniquement, aucun code repris) :
 //! - Entrée USB (report 0x01, 64 o) : octet de statut batterie 53 (bits 0-3 capacité, bits 4-7 état
 //!   de charge), vérifié manette branchée. Bluetooth (report 0x31, 78 o) : un octet de séquence en
 //!   plus avant l'état, donc octet 54.
-//! - Sortie USB (report 0x02, 63 o) / Bluetooth (report 0x31, 78 o, CRC32 final amorcé par l'octet
-//!   0xA2) : bandeau lumineux activé par le bit 2 de `valid_flag1`, couleur aux octets 45/46/47 (USB)
-//!   ou 47/48/49 (Bluetooth).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -64,39 +61,3 @@ pub fn battery() -> Option<(u32, bool)> {
     Some((pct, matches!(charging, 0x1 | 0x2)))
 }
 
-/// Couleur du bandeau lumineux (0-255 par canal). Au mieux : sans effet si la manette ne répond pas.
-pub fn set_lightbar(r: u8, g: u8, b: u8) {
-    let Some(dev) = open() else { return };
-    let mut probe = [0u8; 78];
-    let bt = matches!(dev.read_timeout(&mut probe, 50), Ok(78));
-    if bt {
-        let mut out = [0u8; 78];
-        out[0] = 0x31;
-        out[2] = 0x10; // tag
-        out[4] = 0x04; // valid_flag1 : LIGHTBAR_CONTROL_ENABLE
-        (out[47], out[48], out[49]) = (r, g, b);
-        let mut seeded = Vec::with_capacity(75);
-        seeded.push(0xA2);
-        seeded.extend_from_slice(&out[..74]);
-        out[74..78].copy_from_slice(&crc32(&seeded).to_le_bytes());
-        let _ = dev.write(&out);
-    } else {
-        let mut out = [0u8; 63];
-        out[0] = 0x02;
-        out[2] = 0x04; // valid_flag1 : LIGHTBAR_CONTROL_ENABLE
-        (out[45], out[46], out[47]) = (r, g, b);
-        let _ = dev.write(&out);
-    }
-}
-
-/// CRC-32 standard (IEEE 802.3, comme `zlib::crc32`) : celui attendu par le DualSense en Bluetooth.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}

@@ -1,20 +1,14 @@
-//! Manette -> actions de navigation. Windows.Gaming.Input + XInput (bouton guide, repli).
+//! Manette -> actions de navigation. Windows.Gaming.Input + XInput (bouton guide). Les manettes
+//! PlayStation et Nintendo sont transmises en Xbox 360 par DS4Windows (voir `stores::ds4w`).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-mod hidpad;
 mod mouse;
-mod xpad;
-
-pub fn set_capture(on: bool) {
-    xpad::set_capture(on);
-}
-
 pub use mouse::{set_chord, active as mouse_active, osk as osk_open, backspace, enter, send_text, set_active as set_mouse_active, set_osk};
 
 use windows::core::{w, PCSTR};
-use windows::Gaming::Input::{GameControllerSwitchPosition as Hat, Gamepad, GamepadButtons, RawGameController};
+use windows::Gaming::Input::{Gamepad, GamepadButtons, RawGameController};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -110,9 +104,7 @@ type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 /// Lance le thread de lecture ; `on_nav` est appelé depuis ce thread.
 pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
     let on_nav = std::sync::Arc::new(on_nav);
-    hidpad::spawn();
     mouse::spawn(on_nav.clone());
-    xpad::spawn();
     thread::spawn(move || {
         let on_nav = move |n: Nav| {
             stamp();
@@ -122,28 +114,24 @@ pub fn spawn(on_nav: impl Fn(Nav) + Send + Sync + 'static) {
         let get_state = xinput_get_state_ex().unwrap_or(xinput_get_state);
         let mut xinput = XInput { get_state, connected: [true; 4], tick: 0 };
         register_hotkeys();
-        if sony_present() {
-            LAST_PAD.store(1, Ordering::Relaxed);
-        }
         let mut prev = 0u16;
         let mut next_repeat = Instant::now();
         let mut hold_start = Instant::now();
-            let mut next_erase = Instant::now();
+        let mut next_erase = Instant::now();
+        let mut next_count = Instant::now();
         loop {
             while let Some(nav) = poll_hotkey() {
                 on_nav(nav);
             }
-            // Avec une manette Sony, sa copie virtuelle Xbox (ViGEm) n'est pas relue : une seule source, pas de
-            // double lecture. Seul son emplacement XInput est écarté — les vraies manettes Xbox branchées en
-            // même temps restent utilisables (Windows.Gaming.Input, qui ne distingue pas la copie, est laissé de côté).
-            let sony = read_sony();
-            let other = if xpad::present() { xinput.read(&xpad::virtual_slots()) } else { read_wgi() | xinput.read(&[]) };
-            if sony != 0 {
-                LAST_PAD.store(1, Ordering::Relaxed);
-            } else if other != 0 {
-                LAST_PAD.store(0, Ordering::Relaxed);
+            let now = Instant::now();
+            if now >= next_count {
+                count_foreign();
+                next_count = now + Duration::from_secs(2);
             }
-            let mut cur = sony | other;
+            // Toutes les manettes en XInput / Windows.Gaming.Input : les PlayStation et Nintendo y
+            // arrivent en Xbox 360 par DS4Windows (bouton PS = guide).
+            let mut cur = read_wgi() | xinput.read();
+            ANY_PAD.store(xinput.any(), Ordering::Relaxed);
             // Mode souris (sans clavier visuel) : la manette pilote le curseur, seule la touche guide reste à Hearth.
             if mouse::active() && !mouse::osk() {
                 cur &= GUIDE;
@@ -278,81 +266,6 @@ fn read_wgi() -> u16 {
     bits
 }
 
-const SONY: u16 = 0x054C;
-
-/// DualShock 4 / DualSense : boutons 1 Croix, 2 Rond, 9 Options, 12 PS, 4 L1, 5 R1 ; croix, stick gauche.
-fn read_sony() -> u16 {
-    let mut bits = 0;
-    for s in sony_states() {
-        for (i, bit) in [(1, A), (2, B), (9, START), (12, GUIDE), (4, L1), (5, R1), (3, Y), (0, X), (6, L2), (7, R2)] {
-            if s.buttons[i] {
-                bits |= bit;
-            }
-        }
-        bits |= hat_bits(s.hat);
-        bits |= stick((s.sticks[0] - 0.5) * 2.0, (0.5 - s.sticks[1]) * 2.0);
-    }
-    bits
-}
-
-/// Croix directionnelle 0..7 (haut, puis sens horaire ; 8 = repos) -> bits haut/bas/gauche/droite,
-/// mêmes valeurs que la croix d'XInput (aussi utilisées pour la manette virtuelle).
-pub(crate) fn hat_bits(h: u8) -> u16 {
-    match h {
-        0 => UP,
-        1 => UP | RIGHT,
-        2 => RIGHT,
-        3 => DOWN | RIGHT,
-        4 => DOWN,
-        5 => DOWN | LEFT,
-        6 => LEFT,
-        7 => UP | LEFT,
-        _ => 0,
-    }
-}
-
-/// États de toutes les manettes Sony : lus directement en HID dès qu'une y est ouverte (fiable quel
-/// que soit le mode de rapport où un jeu a laissé la manette, voir `hidpad`), sinon par
-/// Windows.Gaming.Input.
-pub(crate) fn sony_states() -> Vec<hidpad::SonyState> {
-    let hid = hidpad::states();
-    if !hid.is_empty() {
-        return hid;
-    }
-    sony_pads().iter().filter_map(wgi_state).collect()
-}
-
-/// Lecture Windows.Gaming.Input d'une manette Sony, convertie au format de `hidpad`. Axes classés par
-/// `mouse::split` (leur ordre n'est pas garanti : une gâchette au repos prise pour un stick dévié
-/// figeait sinon la navigation dans une direction).
-pub(crate) fn wgi_state(raw: &RawGameController) -> Option<hidpad::SonyState> {
-    let (nb, ns, na) = (raw.ButtonCount().ok()?, raw.SwitchCount().ok()?, raw.AxisCount().ok()?);
-    let mut b = vec![false; nb as usize];
-    let mut s = vec![Hat::Center; ns as usize];
-    let mut a = vec![0.5; na as usize];
-    if raw.GetCurrentReading(&mut b, &mut s, &mut a).is_err() {
-        sony_invalidate(raw);
-        return None;
-    }
-    let mut buttons = [false; 14];
-    for (i, v) in buttons.iter_mut().enumerate() {
-        *v = b.get(i) == Some(&true);
-    }
-    let hat = match s.first().copied().unwrap_or(Hat::Center) {
-        Hat::Up => 0,
-        Hat::UpRight => 1,
-        Hat::Right => 2,
-        Hat::DownRight => 3,
-        Hat::Down => 4,
-        Hat::DownLeft => 5,
-        Hat::Left => 6,
-        Hat::UpLeft => 7,
-        _ => 8,
-    };
-    let (sticks, triggers) = mouse::split(&a);
-    Some(hidpad::SonyState { buttons, hat, sticks, triggers })
-}
-
 struct XInput {
     get_state: GetState,
     connected: [bool; 4],
@@ -360,14 +273,13 @@ struct XInput {
 }
 
 impl XInput {
-    /// `skip` : emplacements à ignorer (copies virtuelles des manettes Sony).
-    fn read(&mut self, skip: &[u32]) -> u16 {
+    fn read(&mut self) -> u16 {
         // Interroger un emplacement vide est lent : on ne le refait qu'une fois par seconde.
         self.tick = self.tick.wrapping_add(1);
         let retry = self.tick.is_multiple_of(100);
         let mut bits = 0;
         for i in 0..4 {
-            if skip.contains(&(i as u32)) || (!self.connected[i] && !retry) {
+            if !self.connected[i] && !retry {
                 continue;
             }
             let mut st = XINPUT_STATE::default();
@@ -386,6 +298,10 @@ impl XInput {
         }
         bits
     }
+
+    fn any(&self) -> bool {
+        self.connected.iter().any(|c| *c)
+    }
 }
 
 /// Direction du stick : seul l'axe dominant compte (un stick poussé un peu en biais déclenchait sinon
@@ -403,32 +319,43 @@ fn stick(x: f64, y: f64) -> u16 {
     }
 }
 
-/// Manette Sony choisie comme « principale » (Réglages > Manettes) : joueur 1 pour les jeux quand
-/// elle est lue par Windows.Gaming.Input (en HID, ordre de connexion). `None` : ordre de Windows.
-static PRIMARY_PAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn set_primary_pad(id: Option<String>) {
-    *PRIMARY_PAD.lock().unwrap_or_else(|e| e.into_inner()) = id;
-}
-
-pub(crate) fn primary_pad() -> Option<String> {
-    PRIMARY_PAD.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Dernière manette utilisée (pour afficher les bons pictogrammes) : 0 Xbox/générique, 1 PlayStation.
+/// Pictogrammes à afficher : 0 Xbox/générique, 1 PlayStation (une manette Sony est branchée).
 static LAST_PAD: AtomicU8 = AtomicU8::new(0);
+/// Manettes PlayStation et Nintendo branchées (transmises aux jeux par DS4Windows).
+static FOREIGN: AtomicU8 = AtomicU8::new(0);
+static ANY_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Une manette Sony est-elle branchée ? (le mode souris ne lit qu'elles)
-pub fn sony_connected() -> bool {
-    !hidpad::states().is_empty() || !sony_pads().is_empty()
-}
+const SONY: u16 = 0x054C;
+const NINTENDO: u16 = 0x057E;
 
 pub fn last_pad() -> u8 {
     LAST_PAD.load(Ordering::Relaxed)
 }
 
-fn sony_present() -> bool {
-    RawGameController::RawGameControllers().is_ok_and(|l| l.into_iter().any(|r| r.HardwareVendorId() == Ok(SONY)))
+/// Au moins une manette lisible (XInput) : condition du mode souris.
+pub fn pad_connected() -> bool {
+    ANY_PAD.load(Ordering::Relaxed)
+}
+
+/// Nombre de manettes PlayStation/Nintendo branchées (chacune a sa copie Xbox 360 créée par DS4Windows).
+pub fn foreign_count() -> usize {
+    FOREIGN.load(Ordering::Relaxed) as usize
+}
+
+/// Recompte les manettes PlayStation/Nintendo (vues par Hearth même cachées aux jeux par HidHide).
+fn count_foreign() {
+    let (mut sony, mut other) = (0u8, 0u8);
+    if let Ok(l) = RawGameController::RawGameControllers() {
+        for r in l {
+            match r.HardwareVendorId() {
+                Ok(SONY) => sony += 1,
+                Ok(NINTENDO) => other += 1,
+                _ => {}
+            }
+        }
+    }
+    FOREIGN.store(sony + other, Ordering::Relaxed);
+    LAST_PAD.store((sony > 0) as u8, Ordering::Relaxed);
 }
 
 static LAST_INPUT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -446,69 +373,6 @@ fn stamp() {
     *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
-/// Manettes Sony : liste tenue à jour en direct par les événements WinRT Ajout/Retrait (pas de
-/// ré-énumération périodique) — une ré-énumération ponctuelle tombant pile pendant une micro-coupure
-/// Bluetooth (manette faible en charge) pouvait renvoyer une liste vide ou un objet resté lié à une
-/// session HID périmée (lecture figée, cf. `stuck` plus haut).
-static SONY_LIST: std::sync::Mutex<Vec<RawGameController>> = std::sync::Mutex::new(Vec::new());
-static SONY_WATCH: std::sync::Once = std::sync::Once::new();
-
-fn refresh_sony_list() {
-    let fresh = RawGameController::RawGameControllers()
-        .map(|l| l.into_iter().filter(|r| r.HardwareVendorId() == Ok(SONY)).collect())
-        .unwrap_or_default();
-    *SONY_LIST.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
-}
-
-fn sony_watch_start() {
-    SONY_WATCH.call_once(|| {
-        refresh_sony_list();
-        let added = windows::Foundation::EventHandler::new(|_, r: windows::core::Ref<'_, RawGameController>| {
-            if let Some(r) = r.as_ref() {
-                if r.HardwareVendorId() == Ok(SONY) {
-                    let mut l = SONY_LIST.lock().unwrap_or_else(|e| e.into_inner());
-                    if !l.contains(r) {
-                        l.push(r.clone());
-                    }
-                }
-            }
-            Ok(())
-        });
-        let removed = windows::Foundation::EventHandler::new(|_, r: windows::core::Ref<'_, RawGameController>| {
-            if let Some(r) = r.as_ref() {
-                SONY_LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != r);
-            }
-            Ok(())
-        });
-        let _ = RawGameController::RawGameControllerAdded(&added);
-        let _ = RawGameController::RawGameControllerRemoved(&removed);
-    });
-}
-
-pub(crate) fn sony_pads() -> Vec<RawGameController> {
-    sony_watch_start();
-    SONY_LIST.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Force une relecture complète des manettes (nouvel appel WinRT, pas la liste mémorisée) : à utiliser
-/// en sortant d'un jeu, au cas où celui-ci aurait changé le mode de rapport HID d'une manette Sony
-/// (Steam Input, DirectInput…) sans déclencher d'événement Ajout/Retrait.
-pub fn resync_pads() {
-    sony_watch_start();
-    refresh_sony_list();
-}
-
-/// Une lecture a échoué sur cet objet précis (session HID périmée) : on le retire, un vrai événement
-/// Ajout/Retrait ou `resync_pads()` le restaurera proprement.
-pub(crate) fn sony_invalidate(raw: &RawGameController) {
-    SONY_LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != raw);
-}
-
-/// Décodage d'un rapport HID Sony (sonde de diagnostic `examples/hid_probe.rs`).
-pub fn probe_parse(product: u16, report: &[u8]) -> Option<String> {
-    hidpad::parse(product, report).map(|s| format!("{s:?}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,35 +387,18 @@ mod tests {
     }
 }
 
-/// Test de vibration (Réglages > Manettes) : vraies manettes Xbox (XInput) et manettes Sony, 0,7 s.
+/// Test de vibration (Réglages > Manettes), 0,7 s, toutes manettes XInput (DS4Windows renvoie la
+/// vibration de sa copie Xbox à la vraie manette PlayStation/Nintendo).
 pub fn test_rumble() {
     thread::spawn(|| {
-        let virt = xpad::virtual_slots();
-        let real: Vec<u32> = (0..4).filter(|i| !virt.contains(i)).collect();
         let set = |v: u16| {
-            for &i in &real {
+            for i in 0..4 {
                 let vib = XINPUT_VIBRATION { wLeftMotorSpeed: v, wRightMotorSpeed: v };
                 unsafe { XInputSetState(i, &vib) };
             }
-            hidpad::test_rumble(v != 0);
         };
         set(50_000);
         thread::sleep(Duration::from_millis(700));
         set(0);
     });
-}
-
-/// Nombre de manettes Xbox virtuelles (une par manette Sony transmise aux jeux).
-pub fn virtual_count() -> usize {
-    xpad::virtual_slots().len()
-}
-
-/// Emplacement XInput (joueur 1 à 4, 0-3) des manettes virtuelles, dans l'ordre de branchement.
-pub fn virtual_slots() -> Vec<u32> {
-    xpad::virtual_slots()
-}
-
-/// Nombre de manettes Sony lues directement en HID (changement = manette branchée ou retirée).
-pub fn sony_hid_count() -> usize {
-    hidpad::pads().len()
 }

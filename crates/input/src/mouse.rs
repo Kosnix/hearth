@@ -1,14 +1,15 @@
-//! Mode souris à la manette PlayStation (connexion à un lanceur, navigateur…) : L3 + R3 l'active ou le quitte.
-//! Stick gauche = curseur, Croix = clic, Rond = clic droit, stick droit = défilement, Triangle = clavier visuel.
+//! Mode souris à la manette (connexion à un lanceur, navigateur…) : L3 + R3 l'active ou le quitte.
+//! Stick gauche = curseur, A/Croix = clic, B/Rond = clic droit, stick droit = défilement, Y/Triangle = clavier visuel.
+//! Toutes les manettes sont lues en XInput (les PlayStation/Nintendo via leur copie Xbox de DS4Windows).
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_GAMEPAD, XINPUT_STATE};
 
 use crate::Nav;
 
@@ -59,14 +60,39 @@ fn key(vk: VIRTUAL_KEY) {
     send(&[k(KEYBD_EVENT_FLAGS(0)), k(KEYEVENTF_KEYUP)]);
 }
 
-fn read() -> Option<crate::hidpad::SonyState> {
-    crate::sony_states().into_iter().next()
+/// Première manette XInput connectée ; un emplacement vide n'est réinterrogé que toutes les 0,5 s
+/// (lent), la manette trouvée est relue directement.
+struct Reader {
+    slot: Option<u32>,
+    next_scan: Instant,
+}
+
+impl Reader {
+    fn read(&mut self) -> Option<XINPUT_GAMEPAD> {
+        let get = |i: u32| {
+            let mut st = XINPUT_STATE::default();
+            (unsafe { XInputGetState(i, &mut st) } == 0).then_some(st.Gamepad)
+        };
+        if let Some(s) = self.slot {
+            if let Some(g) = get(s) {
+                return Some(g);
+            }
+            self.slot = None;
+        }
+        if Instant::now() < self.next_scan {
+            return None;
+        }
+        self.next_scan = Instant::now() + Duration::from_millis(500);
+        let (i, g) = (0..4).find_map(|i| get(i).map(|g| (i, g)))?;
+        self.slot = Some(i);
+        Some(g)
+    }
 }
 
 /// Stick -1..1 avec zone morte, courbe progressive (précis au centre, rapide au bout).
-fn curve(v: f64) -> f64 {
-    let v = (v - 0.5) * 2.0;
-    let m = v.abs();
+fn curve(raw: i16) -> f64 {
+    let v = raw as f64 / 32767.0;
+    let m = v.abs().min(1.0);
     if m < 0.16 {
         0.0
     } else {
@@ -74,19 +100,26 @@ fn curve(v: f64) -> f64 {
     }
 }
 
+const BTN_A: u16 = 0x1000;
+const BTN_B: u16 = 0x2000;
+const BTN_Y: u16 = 0x8000;
+const L3: u16 = 0x0040;
+const R3: u16 = 0x0080;
+
 /// `on_event` reçoit `Nav::Mouse` (mode changé) et `Nav::Osk` (demande du clavier visuel).
 pub fn spawn(on_event: Arc<dyn Fn(Nav) + Send + Sync>) {
     thread::spawn(move || {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok() };
+        let mut reader = Reader { slot: None, next_scan: Instant::now() };
         let (mut chord, mut left, mut right, mut tri) = (false, false, false, false);
         let (mut fx, mut fy, mut wheel) = (0.0f64, 0.0f64, 0.0f64);
         loop {
-            let Some(r) = read() else {
-                thread::sleep(Duration::from_millis(500));
+            let Some(g) = reader.read() else {
+                thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let on = |i: usize| r.buttons[i];
-            let both = on(10) && on(11);
+            let b = g.wButtons.0;
+            let on = |m: u16| b & m != 0;
+            let both = on(L3) && on(R3);
             if both && !chord && (CHORD.load(Ordering::Relaxed) || active()) {
                 let now = !active();
                 set_active(now);
@@ -97,8 +130,7 @@ pub fn spawn(on_event: Arc<dyn Fn(Nav) + Send + Sync>) {
             }
             chord = both;
             if active() && !osk() {
-                let st = r.sticks;
-                let (x, y) = (curve(st[0]), curve(st[1]));
+                let (x, y) = (curve(g.sThumbLX), -curve(g.sThumbLY));
                 // Vitesse proportionnelle à la définition (référence 1920 px) : sinon le curseur rampait en 4K.
                 let speed = 9.0 * (unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) }.max(1920) as f64 / 1920.0);
                 fx += x * speed;
@@ -109,21 +141,21 @@ pub fn spawn(on_event: Arc<dyn Fn(Nav) + Send + Sync>) {
                     fx -= dx as f64;
                     fy -= dy as f64;
                 }
-                wheel += -curve(st[3]) * 18.0;
+                wheel += curve(g.sThumbRY) * 18.0;
                 if wheel.abs() >= 1.0 {
                     mouse(0, 0, wheel as i32, MOUSEEVENTF_WHEEL);
                     wheel -= wheel.trunc();
                 }
-                for (held, down, up, cur) in [(&mut left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, on(1)), (&mut right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, on(2))] {
+                for (held, down, up, cur) in [(&mut left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, on(BTN_A)), (&mut right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, on(BTN_B))] {
                     if cur != *held {
                         mouse(0, 0, 0, if cur { down } else { up });
                         *held = cur;
                     }
                 }
-                if on(3) && !tri {
+                if on(BTN_Y) && !tri {
                     on_event(Nav::Osk);
                 }
-                tri = on(3);
+                tri = on(BTN_Y);
             } else {
                 // Mode quitté ou clavier ouvert : boutons relâchés, pas de clic fantôme.
                 if left {
@@ -134,7 +166,7 @@ pub fn spawn(on_event: Arc<dyn Fn(Nav) + Send + Sync>) {
                     mouse(0, 0, 0, MOUSEEVENTF_RIGHTUP);
                     right = false;
                 }
-                tri = on(3);
+                tri = on(BTN_Y);
             }
             thread::sleep(Duration::from_millis(if active() { 6 } else { 30 }));
         }
@@ -147,29 +179,4 @@ pub fn backspace() {
 
 pub fn enter() {
     key(VK_RETURN);
-}
-
-static KINDS: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
-
-/// Sépare les axes d'une manette Sony sans dépendre de leur ordre : repos à 0 = gâchette, repos à 0,5 = stick
-/// (sticks dans l'ordre gauche X, Y, droit X, Y ; gâchettes gauche, droite). Classement fait à la première lecture.
-pub fn split(a: &[f64]) -> ([f64; 4], [f64; 2]) {
-    let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
-    if k.len() != a.len() {
-        *k = a.iter().map(|v| *v < 0.1).collect();
-    }
-    let (mut s, mut t) = ([0.5; 4], [0.0; 2]);
-    let (mut si, mut ti) = (0, 0);
-    for (i, v) in a.iter().enumerate() {
-        if k[i] {
-            if ti < 2 {
-                t[ti] = *v;
-                ti += 1;
-            }
-        } else if si < 4 {
-            s[si] = *v;
-            si += 1;
-        }
-    }
-    (s, t)
 }

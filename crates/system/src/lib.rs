@@ -349,9 +349,11 @@ pub mod pads {
         pub product: u16,
     }
 
-    /// Identifiant Sony : utile pour repérer la manette virtuelle Xbox 360 que Hearth crée lui-même
+    /// Identifiant Sony : utile pour repérer la manette virtuelle Xbox 360 que DS4Windows crée
     /// (ViGEmBus) quand une manette Sony est branchée (voir `shell::settings::ordered_pads`).
     pub const SONY_VENDOR: u16 = 0x054C;
+    /// Identifiant Nintendo (Switch Pro, Joy-Con) : manettes aussi transmises par DS4Windows.
+    pub const NINTENDO_VENDOR: u16 = 0x057E;
     /// Identifiant Microsoft (Xbox) : celui de cette manette virtuelle.
     pub const XBOX_VENDOR: u16 = 0x045E;
     /// Produit « Xbox 360 filaire » : celui de nos copies virtuelles (et de rares vraies manettes 360).

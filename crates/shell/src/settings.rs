@@ -38,9 +38,12 @@ pub struct Fetched {
     bt_on: Option<bool>,
     bt_paired: Vec<Dev>,
     pads: Vec<system::pads::Pad>,
-    /// Pilotes manettes : ViGEmBus (copies Xbox), HidHide (masquage des vraies manettes Sony).
+    /// Pilotes manettes : ViGEmBus (copies Xbox), HidHide (masquage des vraies manettes PlayStation/Nintendo).
     vigem: bool,
     hidhide: bool,
+    /// DS4Windows installé, lancé.
+    ds4w: bool,
+    ds4w_on: bool,
     wifi_err: String,
     drives: Vec<system::storage::Drive>,
     update: String,
@@ -53,22 +56,11 @@ pub struct Fetched {
     accounts: Vec<(String, bool, Option<String>)>,
 }
 
-/// Ordre choisi par l'utilisateur (identifiants de manettes, le premier est la « principale »,
-/// transmise aux jeux). Les manettes non classées suivent, dans l'ordre où Windows les signale.
-fn pad_order() -> Vec<String> {
-    i18n::pref("pad_order").map(|s| s.split(',').map(String::from).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
-}
-
-fn set_pad_order(ids: &[String]) {
-    i18n::set_pref("pad_order", &ids.join(","));
-    input::set_primary_pad(ids.first().cloned());
-}
-
+/// Manettes à afficher : les copies Xbox 360 créées par DS4Windows (une par manette PlayStation/Nintendo,
+/// signalées par Windows comme des manettes de plus) sont écartées — autant de « Xbox 360 filaire » que de
+/// manettes transmises, les dernières signalées (créées après les vraies) ; les vraies manettes Xbox restent.
 pub fn ordered_pads(raw: Vec<system::pads::Pad>) -> Vec<system::pads::Pad> {
-    // Chaque manette Sony a sa copie virtuelle Xbox 360 (ViGEmBus, pour les jeux) : Windows la signale
-    // comme une manette de plus. On cache autant de « Xbox 360 filaire » qu'il y a de copies, les dernières
-    // signalées (créées après les vraies) ; les vraies manettes Xbox restent.
-    let mut virt = input::virtual_count();
+    let mut virt = if stores::ds4w::running() { input::foreign_count() } else { 0 };
     let mut rest: Vec<system::pads::Pad> = raw;
     while virt > 0 {
         let Some(i) = rest.iter().rposition(|p| p.vendor == system::pads::XBOX_VENDOR && p.product == system::pads::X360_PRODUCT) else { break };
@@ -81,17 +73,7 @@ pub fn ordered_pads(raw: Vec<system::pads::Pad>) -> Vec<system::pads::Pad> {
             p.name = tr("Manette PlayStation");
         }
     }
-    let order = pad_order();
-    let mut out: Vec<system::pads::Pad> = vec![];
-    for id in &order {
-        if let Some(i) = rest.iter().position(|p| &p.id == id) {
-            out.push(rest.remove(i));
-        }
-    }
-    out.extend(rest);
-    // La manette en tête (choisie ou, à défaut, la première détectée) est celle transmise aux jeux.
-    input::set_primary_pad(out.first().map(|p| p.id.clone()));
-    out
+    rest
 }
 
 pub fn fetch(cat: i32) -> Fetched {
@@ -101,7 +83,7 @@ pub fn fetch(cat: i32) -> Fetched {
             Fetched { wifi_on: system::radio::wifi_on(), nets, link: system::net::current(), wifi_err: system::wifi::last_error(), ..Default::default() }
         }
         3 => Fetched { bt_on: system::radio_ext::bluetooth_on(), bt_paired: system::bluetooth::devices(true), ..Default::default() },
-        4 => Fetched { pads: ordered_pads(system::pads::list()), vigem: system::pads::vigem_installed(), hidhide: system::hidhide::installed(), ..Default::default() },
+        4 => Fetched { pads: ordered_pads(system::pads::list()), vigem: system::pads::vigem_installed(), hidhide: system::hidhide::installed(), ds4w: stores::ds4w::installed(), ds4w_on: stores::ds4w::running(), ..Default::default() },
         7 => Fetched { drives: system::storage::drives(), ..Default::default() },
         8 => Fetched { gpus: system::drivers::gpus(), ..Default::default() },
         9 => Fetched { plans: system::power::plans(), sleep_min: system::power::timeout(true), screen_min: system::power::timeout(false), ..Default::default() },
@@ -384,11 +366,6 @@ impl Settings {
             }
             4 if s.loading => vec![row("Lecture…", String::new(), false)],
             4 => {
-                if s.data.pads.len() > 1 {
-                    hint = tr("‹ › pour changer l'ordre : la première est le joueur 1 dans les jeux.");
-                }
-                let sony = s.data.pads.iter().filter(|p| p.vendor == system::pads::SONY_VENDOR).count();
-                let slots = input::virtual_slots();
                 let mut v: Vec<SettingRow> = if s.data.pads.is_empty() {
                     vec![row("Aucune manette détectée", String::new(), false)]
                 } else {
@@ -396,27 +373,27 @@ impl Settings {
                         .iter()
                         .map(|p| {
                             let mut val = p.battery.map_or(tr("Connectée"), |b| format!("{} · {b} %", tr("Connectée")));
-                            // Comment les jeux la voient : une manette Sony l'est comme une manette Xbox (sa copie).
-                            if p.vendor == system::pads::SONY_VENDOR && !slots.is_empty() {
+                            // Comment les jeux la voient : une manette PlayStation/Nintendo l'est comme une manette Xbox (DS4Windows).
+                            if matches!(p.vendor, system::pads::SONY_VENDOR | system::pads::NINTENDO_VENDOR) && s.data.ds4w_on {
                                 val = format!("{val} · {}", tr("Xbox pour les jeux"));
-                                if let ([slot], 1) = (&slots[..], sony) {
-                                    val = format!("{val} ({} {})", tr("joueur"), slot + 1);
-                                }
                             }
-                            row(&p.name, val, s.data.pads.len() > 1)
+                            row(&p.name, val, false)
                         })
                         .collect()
                 };
                 v.push(row("Ajouter une manette via Bluetooth", String::new(), false));
                 v.push(row("Tester la vibration", String::new(), false));
-                let drivers = if !s.data.vigem || !s.data.hidhide {
+                let ready = s.data.vigem && s.data.hidhide && s.data.ds4w;
+                let drivers = if !ready {
                     tr("Pilotes à installer")
+                } else if !s.data.ds4w_on {
+                    tr("DS4Windows arrêté")
                 } else if i18n::pref("pads_hide").as_deref() == Some("0") {
                     tr("Vues en double (originale + Xbox)")
                 } else {
                     tr("Vues comme des manettes Xbox")
                 };
-                v.push(row("Manettes PlayStation dans les jeux", drivers, s.data.vigem && s.data.hidhide));
+                v.push(row("Manettes PlayStation et Nintendo", drivers, ready));
                 v
             }
             13 => {
@@ -501,22 +478,15 @@ impl Settings {
             }
             (0, 3, d) if d != 0 => i18n::set_music_vol((i18n::music_vol() as i32 + d * 10).clamp(0, 100) as u32),
             (0, 4, 0) => i18n::set_music(!i18n::music()),
-            (4, r, d) if d != 0 && s.data.pads.len() > 1 && (r as usize) < s.data.pads.len() => {
-                let r = r as usize;
-                let n = step(r, s.data.pads.len(), d);
-                s.data.pads.swap(r, n);
-                let ids: Vec<String> = s.data.pads.iter().map(|p| p.id.clone()).collect();
-                set_pad_order(&ids);
-            }
             (4, r, 0) if r as usize == s.data.pads.len().max(1) => out = Outcome::OpenBluetooth,
             (4, r, 0) if r as usize == s.data.pads.len().max(1) + 1 => input::test_rumble(),
             (4, r, d) if r as usize == s.data.pads.len().max(1) + 2 => {
-                if !s.data.vigem || !s.data.hidhide {
+                if !s.data.vigem || !s.data.hidhide || !s.data.ds4w {
                     if d == 0 {
                         out = Outcome::PadDrivers;
                     }
                 } else {
-                    // Masquage HidHide coupé : les jeux voient la vraie manette Sony en plus de sa copie Xbox.
+                    // Masquage HidHide coupé : les jeux voient la vraie manette en plus de sa copie Xbox.
                     let hide = i18n::pref("pads_hide").as_deref() == Some("0");
                     i18n::set_pref("pads_hide", if hide { "1" } else { "0" });
                     if !hide {
@@ -864,7 +834,7 @@ fn account_rows(accounts: &[(String, bool, Option<String>)]) -> Vec<(String, Str
         }
         if name == "@admin" {
             // Activée mais d'une version antérieure (invite de mise à jour non validée) : à refaire.
-            let current = *detected && stores::base_dir().join("helper-v7.done").exists();
+            let current = *detected && stores::base_dir().join("helper-v8.done").exists();
             let value = if current {
                 tr("Activée")
             } else if *detected {

@@ -67,20 +67,21 @@ fn hidden_cmd(program: &str) -> std::process::Command {
     c
 }
 
-/// État des composants : 0 à faire, 1 en cours, 2 en place, 3 échec. Ordre : autorisation, manette virtuelle, VC++ x64, VC++ x86, HidHide.
-fn detect_components() -> [u8; 5] {
+/// État des composants : 0 à faire, 1 en cours, 2 en place, 3 échec. Ordre : autorisation, manette virtuelle, VC++ x64, VC++ x86, HidHide, DS4Windows.
+fn detect_components() -> [u8; 6] {
     let ok = |b: bool| if b { 2 } else { 0 };
     let vc = |key: &str| hidden_cmd("reg").args(["query", key, "/v", "Installed"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"));
     [
-        ok(system::admin::enabled() && stores::base_dir().join("helper-v7.done").exists()),
+        ok(system::admin::enabled() && stores::base_dir().join("helper-v8.done").exists()),
         ok(hidden_cmd("sc").args(["query", "ViGEmBus"]).output().is_ok_and(|o| o.status.success())),
         ok(vc(r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64")),
         ok(vc(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x86")),
         ok(system::hidhide::installed()),
+        ok(stores::ds4w::installed()),
     ]
 }
 
-const COMPONENTS: [&str; 5] = ["Autorisation administrateur", "Manette virtuelle (ViGEmBus)", "Visual C++ (x64)", "Visual C++ (x86)", "Masquage des manettes (HidHide)"];
+const COMPONENTS: [&str; 6] = ["Autorisation administrateur", "Manette virtuelle (ViGEmBus)", "Visual C++ (x64)", "Visual C++ (x86)", "Masquage des manettes (HidHide)", "Manettes PlayStation et Nintendo (DS4Windows)"];
 
 impl Shell {
     pub fn oobe_active(&self) -> bool {
@@ -402,7 +403,7 @@ impl Shell {
             let admin_ok = if todo[0] == 1 { system::admin::setup().is_ok() } else { true };
             if todo[0] == 1 {
                 if admin_ok {
-                    let _ = std::fs::write(stores::base_dir().join("helper-v7.done"), "1");
+                    let _ = std::fs::write(stores::base_dir().join("helper-v8.done"), "1");
                 }
                 post(0, admin_ok);
             }
@@ -410,6 +411,14 @@ impl Shell {
                 if todo[i] == 1 {
                     post(i, admin_ok && system::install::winget(id).is_ok());
                 }
+            }
+            // DS4Windows : sans droits administrateur, mais après ViGEmBus (sans pilote, il ne sert à rien).
+            if todo[5] == 1 {
+                let r = stores::ds4w::install();
+                if let Err(e) = &r {
+                    eprintln!("DS4Windows : {e}");
+                }
+                post(5, r.is_ok());
             }
         });
     }

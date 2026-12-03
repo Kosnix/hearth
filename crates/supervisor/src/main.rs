@@ -156,7 +156,25 @@ fn create_console_event() -> windows::Win32::Foundation::HANDLE {
 
 /// Ouvre explorer et attend `hearth console`. Si un shell existe déjà (superviseur lancé
 /// hors Winlogon, en test), on ne touche pas à explorer.
+
+/// DS4Windows (lancé par la console) fermé proprement : hors de Hearth, les manettes PlayStation/Nintendo
+/// redeviennent elles-mêmes (pas de copie Xbox en double avec le masquage levé).
+fn ds4w_stop() {
+    let exe = data_dir().join("DS4Windows").join("DS4Windows.exe");
+    let dotnet = data_dir().join("dotnet");
+    if exe.is_file() {
+        let _ = Command::new(&exe)
+            .args(["-command", "shutdown"])
+            .current_dir(data_dir().join("DS4Windows"))
+            .env("DOTNET_ROOT", &dotnet)
+            .env("DOTNET_ROOT_X64", &dotnet)
+            .env("DOTNET_MULTILEVEL_LOOKUP", "0")
+            .creation_flags(NO_WINDOW)
+            .status();
+    }
+}
 fn desktop_until_console(event: windows::Win32::Foundation::HANDLE) {
+    ds4w_stop();
     let own_explorer = unsafe { GetShellWindow() }.is_invalid();
     if own_explorer {
         let _ = Command::new("explorer.exe").spawn();
@@ -315,9 +333,9 @@ fn elevated() {
                 if st.is_ok_and(|o| o.status.success()) { Ok(()) } else { Err("règle de pare-feu refusée".into()) }
             }
         }
-        // HidHide : les vraies manettes Sony cachées aux jeux (qui ne voient que leurs copies Xbox), sauf
-        // pour la console Hearth (`<chemin de hearth-shell.exe>`).
-        (Some("hidhide-on"), Some(shell)) if shell.to_lowercase().ends_with("hearth-shell.exe") && std::path::Path::new(shell).is_file() => hidhide_on(shell),
+        // HidHide : les vraies manettes PlayStation/Nintendo cachées aux jeux (qui ne voient que leurs copies Xbox), sauf
+        // pour la console Hearth (`<chemin de hearth-shell.exe>`) et DS4Windows (dossier Hearth de l'utilisateur).
+        (Some("hidhide-on"), Some(shell)) if shell.to_lowercase().ends_with("hearth-shell.exe") && std::path::Path::new(shell).is_file() => hidhide_on(shell, &base.join("DS4Windows").join("DS4Windows.exe")),
         (Some("hidhide-off"), _) => hidhide(&["--cloak-off"]).map(|_| ()),
         (Some("wu-install"), _) => windows_update(&dir),
         // Windows Update ne redémarre plus tout seul pendant une session ouverte (une partie en cours) ;
@@ -442,18 +460,23 @@ fn hidhide(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Console autorisée, manettes Sony présentes cachées (USB `VID_054C`, Bluetooth `VID&0002054C`),
-/// masquage activé ; même logique que `system::hidhide::enable` (le superviseur reste sans dépendance lourde).
-fn hidhide_on(shell: &str) -> Result<(), String> {
+/// Console et DS4Windows autorisés, manettes PlayStation/Nintendo présentes cachées (USB `VID_054C`/`VID_057E`,
+/// Bluetooth `VID&0002054C`/`VID&0002057E`), masquage activé ; même logique que `system::hidhide::enable`
+/// (le superviseur reste sans dépendance lourde).
+fn hidhide_on(shell: &str, ds4w: &std::path::Path) -> Result<(), String> {
     let list = hidhide(&["--dev-gaming"])?;
     let paths: Vec<String> = list
         .split("\"deviceInstancePath\"")
         .skip(1)
         .filter_map(|part| part.split('"').nth(1))
         .map(|v| v.replace("\\\\", "\\"))
-        .filter(|p| p.to_uppercase().contains("VID_054C") || p.to_uppercase().contains("VID&0002054C"))
+        .filter(|p| ["054C", "057E"].iter().any(|v| p.to_uppercase().contains(&format!("VID_{v}")) || p.to_uppercase().contains(&format!("VID&0002{v}"))))
         .collect();
+    let ds4w = ds4w.to_string_lossy().into_owned();
     let mut args = vec!["--app-reg", shell];
+    if std::path::Path::new(&ds4w).is_file() {
+        args.extend(["--app-reg", ds4w.as_str()]);
+    }
     for p in &paths {
         args.extend(["--dev-hide", p.as_str()]);
     }
@@ -514,6 +537,7 @@ fn uninstall() -> Result<String, String> {
     r.ok().map_err(|e| e.to_string())?;
     let ps = "Remove-Item ([Environment]::GetFolderPath('Desktop')+'\\Mode console.lnk') -EA SilentlyContinue";
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", ps]).creation_flags(NO_WINDOW).status();
+    ds4w_stop();
     // Assistant administrateur : il retire ses règles de pare-feu, le masquage HidHide, sa tâche et lui-même.
     let helper = Command::new("schtasks").args(["/query", "/tn", ELEVATED_TASK]).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success());
     if helper && !admin_request("uninstall", 30) {
