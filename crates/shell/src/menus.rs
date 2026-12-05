@@ -59,6 +59,15 @@ pub enum Act {
     LibFilter(u8),
     Power(i32),
     CancelDlId(String),
+    /// Programmes ouverts : actions sur un programme (pid racine ; jeu en cours : son identifiant).
+    AppMenu(u32, Option<String>),
+    AppShow(u32),
+    AppClose(u32),
+    /// Fermeture forcée (confirmée si un lanceur télécharge).
+    AppKill(u32, bool),
+    AppsCloseLaunchers,
+    AppsBack,
+    AppService,
     Cancel,
 }
 
@@ -123,7 +132,7 @@ impl Shell {
 
     /// Index courant d'un jeu par son identifiant stable (peut avoir bougé, ou disparu, depuis
     /// l'ouverture du menu).
-    fn gid_of(&self, id: &str) -> Option<usize> {
+    pub fn gid_of(&self, id: &str) -> Option<usize> {
         self.games.borrow().iter().position(|g| g.id == id)
     }
 
@@ -146,6 +155,18 @@ impl Shell {
         let back = self.ui.get_menu_return();
         match act {
             Act::Cancel => self.ui.set_zone(back),
+            Act::AppMenu(pid, game) => {
+                self.apps_sel.set(self.ui.get_msel());
+                self.app_menu(pid, game)
+            }
+            Act::AppShow(pid) => self.app_show(pid),
+            Act::AppClose(pid) => self.app_close(pid),
+            Act::AppKill(pid, ok) => self.app_kill(pid, ok),
+            Act::AppsCloseLaunchers => self.apps_close_launchers(),
+            Act::AppsBack => self.refresh_apps(),
+            Act::AppService => {
+                self.push_notif("DS4Windows", &tr("Utilisé par Hearth pour les manettes PlayStation et Nintendo"));
+            }
             Act::CloseGame(id) => {
                 self.ui.set_zone(back);
                 if let Some(g) = self.gid_of(&id) {

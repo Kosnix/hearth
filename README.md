@@ -41,6 +41,7 @@ Secours si l'interface ne s'affiche pas : Ctrl+Alt+Suppr → Gestionnaire des t�
 - Jeu Steam au lancement capricieux : menu du jeu > « Ouvrir dans Steam Big Picture » (ou menu « + » > « Steam Big Picture ») ; le bouton guide permet de revenir à Hearth ou de fermer Big Picture.
 - Visuels d'un jeu : menu du jeu > « Visuels » : jaquette, fond et logo choisis séparément parmi les images SteamGridDB, ou image personnelle ; « Automatique » pour revenir au choix de Hearth.
 - Mises à jour de Windows : avec celles des jeux, dans Téléchargements.
+- Programmes ouverts (guide ou Réglages > À propos) : lanceurs et applications en arrière-plan avec leur mémoire, à afficher, fermer ou forcer à la manette.
 - Manettes PlayStation (DualShock 4, DualSense) et Nintendo (Switch Pro, Joy-Con) : vues comme des manettes Xbox 360 grâce à [DS4Windows](https://github.com/schmaldeo/DS4Windows) (GPL-3.0), installé et lancé en arrière-plan par Hearth sans droits administrateur (mode portable dans `%LOCALAPPDATA%\Hearth\DS4Windows`, runtime .NET 8 privé dans `%LOCALAPPDATA%\Hearth\dotnet`), avec les pilotes libres ViGEmBus et HidHide (les vraies manettes sont cachées aux jeux, qui n'en voient qu'une). Hearth lit toutes les manettes en XInput ; le bandeau lumineux prend la couleur du thème.
 - **Bureau** (icône du bas) : ouvre le bureau Windows. Le raccourci « Mode console » du bureau (`hearth.exe console`) ramène à la console.
 - Jeux (provisoire, avant les boutiques) : `%LOCALAPPDATA%\Hearth\games.json`

@@ -4,6 +4,7 @@
 pub mod compat;
 pub mod cursor;
 pub mod proctree;
+pub mod apps;
 
 pub use proctree::ProcTree;
 
@@ -268,14 +269,14 @@ pub fn process_running(exe: &str) -> bool {
     }
 }
 
-fn image_path(p: HANDLE) -> Option<PathBuf> {
+pub(crate) fn image_path(p: HANDLE) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe { QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
-fn top_windows() -> Vec<HWND> {
+pub(crate) fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL {
         (*(l.0 as *mut Vec<HWND>)).push(h);
         true.into()

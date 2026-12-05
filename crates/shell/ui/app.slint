@@ -3518,9 +3518,9 @@ export component GuideMenu inherits Window {
     in property <string> clock; // heure, en haut à droite
     in property <int> pad: -1; // batterie de la manette (%), -1 inconnue
     in property <bool> mouse-ok: true; // mode souris disponible (manette Sony branchée)
-    property <int> count: mouse-ok ? 8 : 7;
+    property <int> count: mouse-ok ? 9 : 8;
     in-out property <int> sel: 0;
-    // item (0 reprendre, 1 accueil, 2 fermer, 3 volume, 4 luminosité, 5 wifi ; -1 = fermer le menu),
+    // item (0 reprendre, 1 accueil, 2 fermer, 3 volume, 4 luminosité, 5 wifi, 6 capture, 7 programmes ouverts, 8 souris ; -1 = fermer le menu),
     // delta : 0 valider, -1/+1 gauche/droite
     callback action(int, int);
 
@@ -3677,13 +3677,19 @@ export component GuideMenu inherits Window {
             selected: sel == 6;
             clicked => { root.sel = 6; root.action(6, 0); }
         }
-        // Mode souris : lu sur les manettes Sony seulement (sinon la manette paraîtrait morte).
+        GuideRow {
+            glyph: "\u{E71D}";
+            label: @tr("Programmes ouverts");
+            selected: sel == 7;
+            clicked => { root.sel = 7; root.action(7, 0); }
+        }
+        // Mode souris : seulement avec une manette branchée (sinon la manette paraîtrait morte).
         if mouse-ok: GuideRow {
             glyph: "\u{E765}";
             label: @tr("Souris et clavier");
             value: "L3 + R3";
-            selected: sel == 7;
-            clicked => { root.sel = 7; root.action(7, 0); }
+            selected: sel == 8;
+            clicked => { root.sel = 8; root.action(8, 0); }
         }
     }
     // Notifications.

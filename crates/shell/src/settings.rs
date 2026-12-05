@@ -118,6 +118,8 @@ pub enum Outcome {
     ExportLogs,
     /// Localisation autorisée (Windows l'exige pour lister les réseaux Wi-Fi).
     Location,
+    /// Liste des programmes ouverts (lanceurs, applications).
+    Apps,
     /// Superposition et Steam Cloud rétablis dans la configuration Steam.
     SteamRestore,
     SoundPicker(bool),
@@ -444,6 +446,7 @@ impl Settings {
                 let lc = i18n::pref("close_launchers");
                 let lc = LAUNCHER_CLOSE.iter().find(|(k, _)| Some(*k) == lc.as_deref()).unwrap_or(&LAUNCHER_CLOSE[0]).1;
                 v.push(row("Fermer les lanceurs après un jeu", tr(lc), true));
+                v.push(row("Programmes ouverts", tr("Lanceurs et applications en arrière-plan"), false));
                 // En dernier : les lignes actionnables au-dessus gardent leur position.
                 if let Some(l) = &s.data.link {
                     v.push(row("Réseau", format!("{}  ·  {}", l.name, l.ip), false));
@@ -523,6 +526,7 @@ impl Settings {
                 let n = (i + d).clamp(0, LAUNCHER_CLOSE.len() as i32 - 1) as usize;
                 i18n::set_pref("close_launchers", LAUNCHER_CLOSE[n].0);
             }
+            (11, r, 0) if r as usize == s.data.about.len() + 7 => out = Outcome::Apps,
             (13, 3, 0) => {
                 theme::reset();
                 out = Outcome::ThemeChanged;

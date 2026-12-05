@@ -11,6 +11,7 @@ use i18n::tr;
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 mod addgame;
+mod apps;
 mod bigpic;
 mod desktop;
 mod accounts;
@@ -209,6 +210,9 @@ struct Shell {
     /// Téléchargements comme les jeux) ; `None` hors téléchargement.
     hearth_dl: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>>,
     hearth_dl_timer: slint::Timer,
+    apps_timer: slint::Timer,
+    /// Ligne de la liste des programmes ouverts à retrouver en revenant d'un sous-menu.
+    apps_sel: Cell<i32>,
     sound_catalog: RefCell<Vec<sounds::Pack>>,
     sound_list: RefCell<Vec<sounds::Pack>>,
     pick_ids: RefCell<Vec<String>>,
@@ -433,6 +437,8 @@ fn main() -> Result<(), slint::PlatformError> {
         hearth_checked: Cell::new(None),
         hearth_dl: RefCell::new(None),
         hearth_dl_timer: slint::Timer::default(),
+        apps_timer: slint::Timer::default(),
+        apps_sel: Cell::new(0),
         sound_catalog: RefCell::new(vec![]),
         sound_list: RefCell::new(vec![]),
         pick_ids: RefCell::new(vec![]),
@@ -1417,6 +1423,7 @@ impl Shell {
             }
             settings::Outcome::Oobe => self.oobe_restart(),
             settings::Outcome::Desktop => self.desktop_open(),
+            settings::Outcome::Apps => self.open_apps(),
             settings::Outcome::OpenBluetooth => {
                 self.ui.set_cat(3);
                 self.ui.set_srow(0);
@@ -2093,6 +2100,14 @@ impl Shell {
                 });
             }
             (7, 0) => {
+                // Programmes ouverts : la liste s'affiche dans la console, ramenée devant le jeu.
+                self.hide_guide();
+                if let Some(m) = wm::find_window(MAIN_TITLE) {
+                    wm::focus(m);
+                }
+                self.open_apps();
+            }
+            (8, 0) => {
                 self.hide_guide();
                 self.pad_toggle();
             }
