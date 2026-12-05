@@ -213,6 +213,8 @@ struct Shell {
     apps_timer: slint::Timer,
     /// Ligne de la liste des programmes ouverts à retrouver en revenant d'un sous-menu.
     apps_sel: Cell<i32>,
+    /// Options de lancement Steam lues pour le menu affiché (jeu, options).
+    steam_opts: RefCell<(String, Vec<stores::steamcmd::LaunchOpt>)>,
     sound_catalog: RefCell<Vec<sounds::Pack>>,
     sound_list: RefCell<Vec<sounds::Pack>>,
     pick_ids: RefCell<Vec<String>>,
@@ -439,6 +441,7 @@ fn main() -> Result<(), slint::PlatformError> {
         hearth_dl_timer: slint::Timer::default(),
         apps_timer: slint::Timer::default(),
         apps_sel: Cell::new(0),
+        steam_opts: RefCell::default(),
         sound_catalog: RefCell::new(vec![]),
         sound_list: RefCell::new(vec![]),
         pick_ids: RefCell::new(vec![]),

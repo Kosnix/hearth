@@ -710,6 +710,55 @@ fn install_root(exe: &str) -> Option<std::path::PathBuf> {
     std::path::Path::new(exe).ancestors().find(|p| p.parent().and_then(|q| q.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("common"))).map(|p| p.to_path_buf())
 }
 
+/// Découpe des arguments en unités à cocher : un mot sans `-`/`+` initial est la valeur de l'argument
+/// qui le précède (`-w 1280`, `+connect hôte`) ; les guillemets gardent les espaces.
+fn split_args(s: &str) -> Vec<String> {
+    let mut words: Vec<String> = vec![];
+    let (mut cur, mut quoted, mut any) = (String::new(), false, false);
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    words.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(cur);
+    }
+    let mut out: Vec<String> = vec![];
+    for w in words {
+        match out.last_mut() {
+            Some(prev) if !w.starts_with(['-', '+']) => {
+                prev.push(' ');
+                prev.push_str(&w);
+            }
+            _ => out.push(w),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn split_args() {
+        assert_eq!(super::split_args(" -dx11  -w 1280 +connect \"a b\" -novid"), ["-dx11", "-w 1280", "+connect \"a b\"", "-novid"]);
+        assert!(super::split_args("  ").is_empty());
+    }
+}
+
 impl Shell {
     /// Menu des options de lancement publiées par Steam pour ce jeu (lues par SteamCMD, sans compte).
     pub fn steam_launch_options(&self, id: &str) {
@@ -723,44 +772,89 @@ impl Shell {
     }
 
     fn launch_options_ready(&self, id: &str, opts: Option<Vec<steamcmd::LaunchOpt>>) {
-        let Some(g) = self.games.borrow().iter().find(|g| g.id == id).cloned() else { return };
+        if !self.games.borrow().iter().any(|g| g.id == id) {
+            return;
+        }
         let Some(opts) = opts else {
             self.push_notif(&tr("Options de lancement Steam"), &tr("Lecture impossible (réseau ?)"));
             return;
         };
+        *self.steam_opts.borrow_mut() = (id.to_string(), opts);
+        if !self.show_launch_options(0) {
+            self.push_notif(&tr("Options de lancement Steam"), &tr("Steam ne propose aucune option pour ce jeu"));
+        }
+    }
+
+    /// Menu des options : chaque argument se coche ou se décoche seul ; un autre exécutable se choisit à
+    /// part (jeu lancé par son exécutable seulement). Faux s'il n'y a rien à proposer.
+    fn show_launch_options(&self, sel: i32) -> bool {
+        let (id, opts) = self.steam_opts.borrow().clone();
+        let Some(g) = self.games.borrow().iter().find(|g| g.id == id).cloned() else { return false };
         let root = if g.uri.is_none() { install_root(&g.exe) } else { None };
         let default_exe = opts.first().map(|o| o.exe.clone()).unwrap_or_default();
-        let mut v: Vec<(String, crate::menus::Act)> = vec![];
+        let current = split_args(&g.user_args);
         // Les options sans launcher d'abord.
         let mut sorted = opts.clone();
         sorted.sort_by_key(|o| !steamcmd::skips_launcher(o, &default_exe));
-        for o in sorted {
-            let skip = steamcmd::skips_launcher(&o, &default_exe);
-            let mut label = if o.desc.is_empty() { o.exe.clone() } else { o.desc.clone() };
-            if !o.args.is_empty() {
-                label.push_str(&format!("  ({})", o.args));
+        let mut v: Vec<(String, crate::menus::Act)> = vec![];
+        let mut seen: Vec<String> = vec![];
+        for o in &sorted {
+            for a in split_args(&o.args) {
+                if seen.contains(&a) {
+                    continue;
+                }
+                // « Sans launcher » jugé sur cet argument seul (et la description de son option).
+                let skip = steamcmd::skips_launcher(&steamcmd::LaunchOpt { exe: o.exe.clone(), args: a.clone(), desc: o.desc.clone() }, &default_exe);
+                let mark = if current.contains(&a) { "✓" } else { "    " };
+                let mut label = format!("{mark} {a}");
+                if !o.desc.is_empty() {
+                    label.push_str(&format!("   ·   {}", o.desc));
+                }
+                if skip {
+                    label.push_str(&format!(" ({})", tr("Sans launcher")));
+                }
+                v.push((label, crate::menus::Act::LaunchArg(id.clone(), a.clone())));
+                seen.push(a);
             }
-            if skip {
-                label = format!("{} · {label}", tr("Sans launcher"));
+        }
+        // Autre exécutable : seulement pour un jeu lancé par son exécutable (pas par le client Steam).
+        if let Some(r) = &root {
+            let mut exes: Vec<&steamcmd::LaunchOpt> = sorted.iter().filter(|o| !o.exe.eq_ignore_ascii_case(&default_exe)).collect();
+            exes.dedup_by(|a, b| a.exe.eq_ignore_ascii_case(&b.exe));
+            for o in exes {
+                let path = r.join(&o.exe).to_string_lossy().into_owned();
+                let on = g.exe_override.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&path));
+                let name = if o.desc.is_empty() { o.exe.clone() } else { format!("{}   ·   {}", o.exe, o.desc) };
+                let exe = if on { g.exe.clone() } else { path };
+                v.push((format!("{} {name}", if on { "✓" } else { "    " }), crate::menus::Act::LaunchOption(id.clone(), g.user_args.clone(), Some(exe))));
             }
-            // Autre exécutable : seulement pour un jeu lancé par son exécutable (pas par le client Steam).
-            let other_exe = !o.exe.eq_ignore_ascii_case(&default_exe);
-            let exe = match (&root, other_exe) {
-                (Some(r), true) => Some(r.join(&o.exe).to_string_lossy().into_owned()),
-                _ => None,
-            };
-            if other_exe && exe.is_none() && o.args.is_empty() {
-                continue; // rien d'applicable via le client Steam
-            }
-            v.push((label, crate::menus::Act::LaunchOption(id.to_string(), o.args.clone(), exe)));
         }
         if v.is_empty() {
-            self.push_notif(&tr("Options de lancement Steam"), &tr("Steam ne propose aucune option pour ce jeu"));
-            return;
+            return false;
         }
-        v.push((tr("Aucun argument"), crate::menus::Act::LaunchOption(id.to_string(), String::new(), root.as_ref().map(|_| g.exe.clone()))));
-        v.push((tr("Annuler"), crate::menus::Act::Cancel));
+        if !g.user_args.trim().is_empty() || g.exe_override.is_some() {
+            v.push((tr("Aucun argument"), crate::menus::Act::LaunchOption(id.clone(), String::new(), root.as_ref().map(|_| g.exe.clone()))));
+        }
+        v.push((tr("Retour"), crate::menus::Act::Cancel));
+        let n = v.len() as i32;
         self.menu_show(format!("{} : {}", tr("Options de lancement Steam"), g.name), v);
+        self.ui.set_msel(sel.clamp(0, n - 1));
+        true
+    }
+
+    /// Ajoute ou retire un argument des arguments du jeu, menu gardé ouvert sur la même ligne.
+    pub fn toggle_launch_arg(&self, id: &str, arg: &str) {
+        let sel = self.ui.get_msel();
+        let Some(cur) = self.games.borrow().iter().find(|g| g.id == id).map(|g| g.user_args.clone()) else { return };
+        let mut args = split_args(&cur);
+        match args.iter().position(|a| a == arg) {
+            Some(i) => {
+                args.remove(i);
+            }
+            None => args.push(arg.to_string()),
+        }
+        self.set_launch(id, args.join(" "), None);
+        self.show_launch_options(sel);
     }
 
     /// Jeux Steam installés jamais examinés : leurs options de lancement sont lues (SteamCMD, sans

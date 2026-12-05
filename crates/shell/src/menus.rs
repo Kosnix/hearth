@@ -33,6 +33,8 @@ pub enum Act {
     SteamOptions(String),
     /// Option de lancement Steam choisie : (jeu, arguments, exécutable éventuel).
     LaunchOption(String, String, Option<String>),
+    /// Un argument d'une option de lancement Steam, ajouté ou retiré des arguments du jeu.
+    LaunchArg(String, String),
     Reart(String),
     /// Menu « Visuels » d'un jeu, puis choix d'un visuel (`cover`, `hero`, `logo`) ou retour à l'automatique.
     Visuals(String),
@@ -224,6 +226,7 @@ impl Shell {
                 self.set_launch(&id, args, exe);
                 self.push_notif(&tr("Arguments de lancement"), &tr("Option de lancement appliquée"));
             }
+            Act::LaunchArg(id, arg) => self.toggle_launch_arg(&id, &arg),
             Act::Rename(id) => {
                 let Some(name) = self.games.borrow().iter().find(|g| g.id == id).map(|g| g.name.clone()) else { return };
                 *self.rename_id.borrow_mut() = Some(id);
