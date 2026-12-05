@@ -119,7 +119,7 @@ impl Shell {
         self.hearth_prompted.set(true);
         self.menu_show(
             format!("{} {ver}", tr("Mise à jour de Hearth disponible :")),
-            vec![(tr("Installer la mise à jour (silencieux)"), Act::SelfUpdate), (tr("Plus tard"), Act::Cancel)],
+            vec![(tr("Installer la mise à jour"), Act::SelfUpdate), (tr("Plus tard"), Act::Cancel)],
         );
         // Fenêtre qui s'ouvre toute seule : un A destiné à autre chose ne doit pas installer (et redémarrer).
         self.ui.set_msel(1);
