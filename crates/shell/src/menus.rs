@@ -28,6 +28,8 @@ pub enum Act {
     ConfirmDeleteProfile(usize),
     /// Passage au bureau Windows, confirmé.
     Desktop,
+    /// Désinstallation de Hearth, confirmée.
+    UninstallHearth,
     Rename(String),
     Args(String),
     SteamOptions(String),
@@ -201,6 +203,16 @@ impl Shell {
             Act::ConfirmDeleteProfile(i) => {
                 self.ui.set_zone(back);
                 self.profile_delete(i);
+            }
+            Act::UninstallHearth => {
+                // Le superviseur rétablit le bureau Windows, arrête la console et supprime le programme.
+                let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("hearth.exe")));
+                if exe.is_some_and(|e| std::process::Command::new(e).args(["remove", "--yes"]).spawn().is_ok()) {
+                    self.push_notif("Hearth", &tr("Désinstallation…"));
+                } else {
+                    self.push_notif("Hearth", &tr("Désinstallation impossible"));
+                }
+                self.ui.set_zone(back);
             }
             Act::Desktop => {
                 wm::cursor::restore();

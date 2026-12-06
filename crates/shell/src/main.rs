@@ -1439,6 +1439,14 @@ impl Shell {
             settings::Outcome::Oobe => self.oobe_restart(),
             settings::Outcome::Desktop => self.desktop_open(),
             settings::Outcome::Apps => self.open_apps(),
+            settings::Outcome::Uninstall => {
+                self.menu_show(
+                    format!("{} ?", tr("Désinstaller Hearth")),
+                    vec![(tr("Oui, désinstaller"), menus::Act::UninstallHearth), (tr("Annuler"), menus::Act::Cancel)],
+                );
+                // « Annuler » présélectionné : un double appui ne désinstalle pas.
+                self.ui.set_msel(1);
+            }
             settings::Outcome::OpenBluetooth => {
                 self.ui.set_cat(3);
                 self.ui.set_srow(0);

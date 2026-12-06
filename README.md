@@ -29,8 +29,11 @@ Binaires produits dans `target\release\` :
 
 ```
 hearth.exe install     # copie dans %LOCALAPPDATA%\Hearth\app et remplace explorer pour cet utilisateur
-hearth.exe uninstall   # rétablit explorer
+hearth.exe uninstall   # rétablit explorer (garde le programme)
+hearth.exe remove      # désinstallation complète, confirmée (comme « Désinstaller » dans les applications de Windows)
 ```
+
+Désinstallation aussi depuis la console (Réglages > À propos > « Désinstaller Hearth ») ou Paramètres > Applications > Applications installées > Hearth : bureau Windows rétabli tout de suite, jeux et données gardés dans `%LOCALAPPDATA%\Hearth`.
 
 Effet à la prochaine ouverture de session. Fonctionne sur Famille/Pro (clé `HKCU\...\Winlogon\Shell`).
 Secours si l'interface ne s'affiche pas : Ctrl+Alt+Suppr → Gestionnaire des tâches → Exécuter `explorer`.

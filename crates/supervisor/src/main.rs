@@ -32,6 +32,7 @@ fn main() {
     match env::args().nth(1).as_deref() {
         Some("install") => cli(install()),
         Some("uninstall") => cli(uninstall()),
+        Some("remove") => remove(env::args().nth(2).as_deref() == Some("--yes")),
         Some("setup-admin") => cli(setup_admin()),
         Some("elevated") => elevated(),
         Some("console") => unsafe {
@@ -249,7 +250,88 @@ fn install() -> Result<String, String> {
         .arg(data_dir().join("hearth.ico"))
         .creation_flags(NO_WINDOW)
         .status();
+    register_uninstall(&dst);
     Ok(format!("Installé dans {}. Actif à la prochaine ouverture de session.", dst.display()))
+}
+
+/// Entrée « Hearth » des applications installées de Windows (par utilisateur, sans droits
+/// administrateur) ; « Désinstaller » y lance `hearth.exe remove`. Réécrite à chaque mise à jour.
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Hearth";
+
+fn register_uninstall(dir: &std::path::Path) {
+    let exe = dir.join("hearth.exe");
+    let kb: u64 = fs::read_dir(dir).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>() / 1024).unwrap_or(0);
+    let strings = [
+        ("DisplayName", "Hearth".to_string()),
+        ("DisplayVersion", include_str!("../../../VERSION").trim().to_string()),
+        ("Publisher", "Hearth".to_string()),
+        ("DisplayIcon", data_dir().join("hearth.ico").to_string_lossy().into_owned()),
+        ("InstallLocation", dir.to_string_lossy().into_owned()),
+        ("UninstallString", format!("\"{}\" remove", exe.display())),
+        ("URLInfoAbout", "https://github.com/Kosnix/hearth".to_string()),
+    ];
+    for (name, v) in strings {
+        if let Err(e) = set_string(UNINSTALL_KEY, name, &v) {
+            log(&format!("registre {UNINSTALL_KEY}\\{name} : {e}"));
+        }
+    }
+    let _ = set_dword(UNINSTALL_KEY, "NoModify", 1);
+    let _ = set_dword(UNINSTALL_KEY, "NoRepair", 1);
+    let _ = set_dword(UNINSTALL_KEY, "EstimatedSize", kb.min(u32::MAX as u64) as u32);
+}
+
+/// Désinstallation complète (applications de Windows, ou console avec `--yes` après sa propre
+/// confirmation) : bureau Windows rétabli tout de suite, console arrêtée, programme supprimé. Les jeux,
+/// la bibliothèque et les réglages (%LOCALAPPDATA%\Hearth) restent : ils peuvent contenir des jeux.
+fn remove(confirmed: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
+    let fr = fr();
+    let ask = if fr {
+        "Désinstaller Hearth ?\n\nLe bureau Windows est rétabli tout de suite et la console est fermée.\n\nVos jeux, votre bibliothèque et vos réglages restent dans le dossier de Hearth : vous pourrez le supprimer ensuite si vous n'en avez plus besoin."
+    } else {
+        "Uninstall Hearth?\n\nThe Windows desktop is restored right away and the console is closed.\n\nYour games, library and settings stay in the Hearth folder: you can delete it afterwards if you no longer need it."
+    };
+    if !confirmed && unsafe { MessageBoxW(None, &HSTRING::from(ask), w!("Hearth"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) } != IDYES {
+        return;
+    }
+    log("désinstallation demandée");
+    let r = uninstall();
+    // Raccourci de la version bureau (celui du mode console est retiré par `uninstall`).
+    let ps = "Remove-Item ([Environment]::GetFolderPath('Desktop')+'\\Hearth (bureau).lnk') -EA SilentlyContinue";
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", ps]).creation_flags(NO_WINDOW).status();
+    let _ = unsafe { windows::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY)) };
+    // Console et superviseur arrêtés (pas ce processus), puis bureau Windows s'il n'y en a pas.
+    let me = std::process::id().to_string();
+    let _ = Command::new("taskkill").args(["/f", "/im", SHELL_EXE]).creation_flags(NO_WINDOW).status();
+    let _ = Command::new("taskkill").args(["/f", "/im", "hearth.exe", "/fi"]).arg(format!("PID ne {me}")).creation_flags(NO_WINDOW).status();
+    hidhide_release();
+    // Windows relance parfois lui-même le shell (désormais explorer) quand le superviseur s'arrête.
+    thread::sleep(Duration::from_secs(2));
+    if unsafe { GetShellWindow() }.is_invalid() {
+        let _ = Command::new("explorer.exe").spawn();
+    }
+    let app = data_dir().join("app");
+    let msg = match &r {
+        Ok(_) if fr => format!("Hearth est désinstallé.\n\nVos jeux et données restent dans :\n{}", data_dir().display()),
+        Ok(_) => format!("Hearth is uninstalled.\n\nYour games and data remain in:\n{}", data_dir().display()),
+        Err(e) if fr => format!("Désinstallation incomplète : {e}"),
+        Err(e) => format!("Uninstall incomplete: {e}"),
+    };
+    let flags = if r.is_ok() { MB_OK | MB_ICONINFORMATION } else { MB_OK };
+    unsafe { MessageBoxW(None, &HSTRING::from(msg), w!("Hearth"), flags) };
+    // Programme supprimé après la fin de ce processus (un exécutable en cours ne peut être supprimé).
+    if r.is_ok() && exe_dir() == app {
+        let _ = Command::new("cmd")
+            .raw_arg(format!("/c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", app.display()))
+            .creation_flags(NO_WINDOW | 0x0000_0008)
+            .spawn();
+    }
+}
+
+/// Langue de l'interface : français si Windows est en français.
+fn fr() -> bool {
+    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    lang & 0xFF == 0x0C
 }
 
 
@@ -534,7 +616,10 @@ fn admin_request(op: &str, secs: u64) -> bool {
 
 fn uninstall() -> Result<String, String> {
     let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(WINLOGON), w!("Shell")) };
-    r.ok().map_err(|e| e.to_string())?;
+    // Valeur déjà absente : explorer est déjà le shell.
+    if r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        r.ok().map_err(|e| e.to_string())?;
+    }
     let ps = "Remove-Item ([Environment]::GetFolderPath('Desktop')+'\\Mode console.lnk') -EA SilentlyContinue";
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", ps]).creation_flags(NO_WINDOW).status();
     ds4w_stop();

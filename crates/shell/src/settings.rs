@@ -120,6 +120,8 @@ pub enum Outcome {
     Location,
     /// Liste des programmes ouverts (lanceurs, applications).
     Apps,
+    /// Désinstallation de Hearth (confirmée dans un menu).
+    Uninstall,
     /// Superposition et Steam Cloud rétablis dans la configuration Steam.
     SteamRestore,
     SoundPicker(bool),
@@ -447,6 +449,7 @@ impl Settings {
                 let lc = LAUNCHER_CLOSE.iter().find(|(k, _)| Some(*k) == lc.as_deref()).unwrap_or(&LAUNCHER_CLOSE[0]).1;
                 v.push(row("Fermer les lanceurs après un jeu", tr(lc), true));
                 v.push(row("Programmes ouverts", tr("Lanceurs et applications en arrière-plan"), false));
+                v.push(row("Désinstaller Hearth", tr("Rétablir le bureau Windows"), false));
                 // En dernier : les lignes actionnables au-dessus gardent leur position.
                 if let Some(l) = &s.data.link {
                     v.push(row("Réseau", format!("{}  ·  {}", l.name, l.ip), false));
@@ -527,6 +530,7 @@ impl Settings {
                 i18n::set_pref("close_launchers", LAUNCHER_CLOSE[n].0);
             }
             (11, r, 0) if r as usize == s.data.about.len() + 7 => out = Outcome::Apps,
+            (11, r, 0) if r as usize == s.data.about.len() + 8 => out = Outcome::Uninstall,
             (13, 3, 0) => {
                 theme::reset();
                 out = Outcome::ThemeChanged;
