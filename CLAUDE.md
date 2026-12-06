@@ -25,6 +25,10 @@ Hearth est installé comme shell de ce compte (`hearth.exe install`) : pas d'exp
 - `SetForegroundWindow` depuis l'arrière-plan : maintenir Alt via `SendInput` (`wm::focus`).
 - Les apps intégrées (Bloc-notes, Paint…) sont des apps empaquetées : leurs fenêtres n'appartiennent pas au job ; pour tester l'encapsulation, utiliser un vrai exe Win32 (ex. `C:\Program Files\Git\usr\bin\mintty.exe`).
 - Ne jamais redémarrer `sshd` depuis une session SSH.
+- Steam (interface actuelle) affiche ses dialogues de lancement (contrat, choix du mode, arguments `steam://run`) dans sa fenêtre principale : la réduire bloque le lancement. Attente détectée par `logs\console_log.txt` (« waiting for user response to … ») ; `-applaunch` évite la confirmation des arguments.
+- Outil de contrôle du bureau (computer-use) : masque les fenêtres des applications non autorisées, console comprise (elle semble avoir quitté) ; préférer `tools/dev.ps1`.
+- Steam (interface actuelle) affiche ses dialogues de lancement (contrat, choix du mode, arguments `steam://run`) dans sa fenêtre principale : la réduire bloque le lancement. Attente détectée par `logsnsole_log.txt` (« waiting for user response to … ») ; `-applaunch` évite la confirmation des arguments.
+- Outil de contrôle du bureau (computer-use) : masque les fenêtres des applications non autorisées, console comprise (elle semble avoir quitté) ; préférer `tools/dev.ps1`.
 - La manette est lue même quand la console est en arrière-plan : toute action hors guide doit vérifier que la console est au premier plan (sinon navigation à l'aveugle, déjà arrivé jusqu'à « Veille »).
 - Un jeu qui change la résolution (SDL/OpenGL `--fullscreen`) n'est pas signalé « D3D plein écran » : détecté via `EnumDisplaySettings` courant ≠ registre (`wm::exclusive_fullscreen`).
 - L'overlay du guide ne doit jamais prendre le focus (WS_EX_NOACTIVATE, affichage par `SetWindowPos` + `SWP_NOACTIVATE`) : sinon le jeu plein écran se réduit et clignote.

@@ -35,6 +35,7 @@ mod playtime;
 mod prefs;
 mod settings;
 mod theme;
+mod steamwatch;
 
 slint::include_modules!();
 
@@ -189,6 +190,12 @@ struct Shell {
     fg_main: Cell<bool>,
     steam_timer: slint::Timer,
     steam_until: Cell<Option<std::time::Instant>>,
+    /// Lancement par Steam : position du journal du client au lancement, dialogue en attente (depuis, montré),
+    /// mode souris activé pour y répondre, compteur de lecture du jeu en cours.
+    steam_log_from: Cell<u64>,
+    steam_prompt: Cell<Option<(std::time::Instant, bool)>>,
+    steam_prompt_mouse: Cell<bool>,
+    steam_poll_n: Cell<u32>,
     dl: RefCell<Vec<scmd::Dl>>,
     dl_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     dl_rows: Rc<VecModel<DlRow>>,
@@ -423,6 +430,10 @@ fn main() -> Result<(), slint::PlatformError> {
         fg_main: Cell::new(true),
         steam_timer: slint::Timer::default(),
         steam_until: Cell::new(None),
+        steam_log_from: Cell::new(0),
+        steam_prompt: Cell::new(None),
+        steam_prompt_mouse: Cell::new(false),
+        steam_poll_n: Cell::new(0),
         dl: RefCell::new(vec![]),
         dl_pid: Default::default(),
         dl_rows: Rc::new(VecModel::default()),
@@ -976,12 +987,13 @@ impl Shell {
         }
         if let Some(uri) = &g.uri {
             // Lancement par le client de la boutique : le jeu n'est pas encapsulé, on suivra sa fenêtre (tick).
-            // Arguments de l'utilisateur : `steam://run/<id>//<arguments>/`, le moyen prévu par Steam.
-            let uri = match (uri.strip_prefix("steam://rungameid/"), g.user_args.trim()) {
-                (Some(id), a) if !a.is_empty() => format!("steam://run/{id}//{}/", a.replace(' ', "%20")),
-                _ => uri.clone(),
-            };
-            system::open_uri(&uri);
+            // Arguments de l'utilisateur : `steam.exe -applaunch <id> <arguments>` (`steam://run/<id>//<arguments>/`
+            // fait confirmer les arguments dans une fenêtre de Steam, à chaque lancement).
+            self.steam_log_from.set(stores::steam_log_len());
+            let applaunch = uri.strip_prefix("steam://rungameid/").filter(|_| !g.user_args.trim().is_empty());
+            if !applaunch.is_some_and(|id| stores::steam_applaunch(id, &split_args(&g.user_args))) {
+                system::open_uri(uri);
+            }
             self.ext_pending.set(Some((i, std::time::Instant::now())));
             if steam_uri {
                 self.steam_keep(1800);
@@ -2159,11 +2171,12 @@ impl Shell {
             self.open_cat_keep(self.ui.get_cat());
         }
         self.track_ext_game();
+        self.steam_watch_tick();
         self.bigpic_tick();
         // En jeu, L3 + R3 appartient au jeu : pas de mode souris (sinon la manette ne navigue plus au retour au menu).
         let in_game = !self.running.borrow().is_empty() || self.ext_game.borrow().is_some() || self.ext_pending.get().is_some();
         input::set_chord(!in_game);
-        if in_game && input::mouse_active() && wm::find_window(MAIN_TITLE).is_none_or(|h| h != wm::foreground()) {
+        if in_game && !self.steam_prompt_shown() && input::mouse_active() && wm::find_window(MAIN_TITLE).is_none_or(|h| h != wm::foreground()) {
             input::set_mouse_active(false);
             self.pad_sync();
         }

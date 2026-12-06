@@ -220,6 +220,46 @@ pub fn client_user() -> u32 {
     reg::dword(HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess", "ActiveUser").unwrap_or(0)
 }
 
+/// Jeu lancé par le client Steam en ce moment (0 : aucun), d'où qu'il ait été lancé.
+pub fn running_appid() -> u32 {
+    reg::dword(HKEY_CURRENT_USER, r"Software\Valve\Steam", "RunningAppID").unwrap_or(0)
+}
+
+/// Lance un jeu par le client avec des arguments : `-applaunch` ne demande pas de confirmation, au
+/// contraire de `steam://run/<id>//<arguments>/` (dialogue « arguments personnalisés »).
+pub fn applaunch(appid: &str, args: &[String]) -> bool {
+    let Some(r) = root() else { return false };
+    std::process::Command::new(r.join("steam.exe")).arg("-applaunch").arg(appid).args(args).spawn().is_ok()
+}
+
+fn console_log() -> Option<PathBuf> {
+    Some(root()?.join("logs").join("console_log.txt"))
+}
+
+/// Taille actuelle du journal du client : point de départ pour `launch_prompt`.
+pub fn console_log_len() -> u64 {
+    console_log().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+}
+
+/// Le client attend-il une réponse de l'utilisateur pour lancer ce jeu (contrat de licence, choix du mode
+/// de lancement, arguments, conflit de sauvegarde…) ? Dernière étape notée pour lui dans le journal
+/// depuis `from` : « LaunchApp waiting for user response to <étape> ».
+pub fn launch_prompt(appid: &str, from: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(console_log()?).ok()?;
+    let len = f.metadata().ok()?.len();
+    // Journal recommencé (redémarrage de Steam) : tout relire ; au plus les 256 derniers Ko.
+    let start = if from > len { 0 } else { from }.max(len.saturating_sub(256 * 1024));
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let tag = format!("GameAction [AppID {appid},");
+    let last = text.lines().rev().find(|l| l.contains(&tag))?;
+    let task = last.split("waiting for user response to ").nth(1)?;
+    Some(task.split_whitespace().next().unwrap_or("").to_string())
+}
+
 /// Démarre le client Steam (réduit dans la zone de notification si `silent`).
 pub fn client_start(silent: bool) -> bool {
     let Some(r) = root() else { return false };

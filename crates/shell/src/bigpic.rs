@@ -28,7 +28,7 @@ fn window() -> Option<wm::HWND> {
 }
 
 /// La fenêtre `h` appartient-elle à Steam ou à un processus lancé par lui (un jeu) ?
-fn steam_owned(h: wm::HWND) -> bool {
+pub(crate) fn steam_owned(h: wm::HWND) -> bool {
     let snap = wm::proctree::snapshot();
     let mut pid = wm::window_pid(h);
     for _ in 0..16 {
